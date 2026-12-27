@@ -81,6 +81,8 @@ PRESENCE_PRUNE = 24 * 3600
 MAX_PRESENCE_LIST = 200
 MAX_ADMIN_MSG = 400
 MAX_GUEST_REPLY = 1000
+TELEPORT_CLAIM_TIMEOUT = 30
+MAX_TELEPORT_ORDERS = 200
 GEO_TTL = 24 * 3600
 WEBHOOK_TIMEOUT = 8.0
 GEO_EMPTY = {"city": "", "region": "", "country": "", "country_code": ""}
@@ -392,7 +394,43 @@ def init_db() -> None:
                 replied_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_admin_messages_gsid ON admin_messages(gsid, id);
+            CREATE TABLE IF NOT EXISTS teleport_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                place_id TEXT NOT NULL DEFAULT '',
+                job_id TEXT NOT NULL DEFAULT '',
+                direct INTEGER NOT NULL DEFAULT 1,
+                server_mode TEXT NOT NULL DEFAULT 'new',
+                roll_n INTEGER NOT NULL DEFAULT 2,
+                target_user TEXT NOT NULL DEFAULT '',
+                armed INTEGER NOT NULL DEFAULT 0,
+                done INTEGER NOT NULL DEFAULT 0,
+                armed_at INTEGER NOT NULL DEFAULT 0,
+                fired_at INTEGER NOT NULL DEFAULT 0,
+                updated_by INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS teleport_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_user TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+                place_id TEXT NOT NULL,
+                job_id TEXT NOT NULL DEFAULT '',
+                direct INTEGER NOT NULL DEFAULT 1,
+                server_mode TEXT NOT NULL DEFAULT 'new',
+                reason TEXT NOT NULL DEFAULT 'manual',
+                created_at INTEGER NOT NULL,
+                delivered_gsid TEXT NOT NULL DEFAULT '',
+                delivered_at INTEGER NOT NULL DEFAULT 0,
+                acked_at INTEGER NOT NULL DEFAULT 0,
+                ok INTEGER NOT NULL DEFAULT 0,
+                via TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_teleport_orders_target ON teleport_orders(target_user, acked_at, id);
             """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO teleport_state(id, updated_at) VALUES (1, ?)",
+            (int(time.time()),),
         )
         # migrate older databases that predate photo/platform/handle columns
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(creators)")}
@@ -1160,6 +1198,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/admin/presence":
                 self.handle_admin_presence(conn)
                 return
+            if path == "/api/admin/teleport":
+                self.handle_admin_teleport_orders(conn)
+                return
             raise ApiError(404, "No encontrado")
         finally:
             conn.close()
@@ -1185,6 +1226,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/admin/message":
                 self.handle_admin_message(conn, data)
+                return
+            if path == "/api/admin/teleport":
+                self.handle_admin_teleport(conn, data)
+                return
+            if path == "/api/teleport/ack":
+                self.handle_teleport_ack(conn, data)
                 return
             if path in ("/api/signup", "/api/register"):
                 self.handle_signup(conn, data)
@@ -1364,6 +1411,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         if secrets.randbelow(40) == 0:
             self._prune_presence(conn, now)
+        teleports = self.teleport_claim(conn, now, gsid, user)
         conn.commit()
         geo_cached(conn, ip)
         pending = [
@@ -1375,7 +1423,278 @@ class Handler(BaseHTTPRequestHandler):
             }
             for r in pending_rows
         ]
-        self.send_json(200, {"ok": True, "gsid": gsid, "pending": pending})
+        self.send_json(
+            200,
+            {"ok": True, "gsid": gsid, "pending": pending, "teleports": teleports},
+        )
+
+    # ---------- teleport dispatch (admin panel -> target device) ----------
+    def teleport_settings(self, data: dict) -> tuple[str, str, str, int, bool]:
+        place = str(data.get("placeId") or "").strip()
+        if not re.match(r"^\d{5,25}$", place):
+            raise ApiError(400, "Place ID inválido: solo dígitos (5-25).")
+        job = str(data.get("jobId") or "").strip()
+        if job and not re.match(r"^[A-Za-z0-9_-]{1,64}$", job):
+            raise ApiError(400, "Job ID inválido.")
+        mode = str(data.get("serverMode") or "new").strip().lower()
+        if mode not in ("new", "normal"):
+            mode = "new"
+        if mode == "normal" and not job:
+            raise ApiError(400, "Job ID requerido para Normal Player Server.")
+        try:
+            roll_n = int(data.get("rollN", 2))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Número de tiradas no válido.")
+        roll_n = max(1, min(99, roll_n))
+        direct = bool(data.get("direct", True))
+        return place, job, mode, roll_n, direct
+
+    def teleport_target(self, conn: sqlite3.Connection, raw: str, allow_empty: bool = True) -> str:
+        name = str(raw or "").strip()
+        if not name:
+            if allow_empty:
+                return ""
+            raise ApiError(400, "Selecciona un usuario registrado como objetivo.")
+        row = conn.execute(
+            "SELECT username FROM users WHERE username = ? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "Ese usuario no está registrado.")
+        return row["username"]
+
+    def teleport_state_public(self, conn: sqlite3.Connection) -> dict:
+        r = conn.execute("SELECT * FROM teleport_state WHERE id = 1").fetchone()
+        if r is None:
+            return {
+                "placeId": "", "jobId": "", "direct": True, "serverMode": "new",
+                "rollN": 2, "targetUser": "", "armed": False, "done": 0,
+                "armedAt": 0, "firedAt": 0, "updatedAt": 0,
+            }
+        return {
+            "placeId": r["place_id"] or "",
+            "jobId": r["job_id"] or "",
+            "direct": bool(r["direct"]),
+            "serverMode": r["server_mode"] or "new",
+            "rollN": int(r["roll_n"] or 2),
+            "targetUser": r["target_user"] or "",
+            "armed": bool(r["armed"]),
+            "done": int(r["done"] or 0),
+            "armedAt": int(r["armed_at"] or 0),
+            "firedAt": int(r["fired_at"] or 0),
+            "updatedAt": int(r["updated_at"] or 0),
+        }
+
+    def teleport_order_public(self, r: sqlite3.Row) -> dict:
+        return {
+            "id": int(r["id"]),
+            "targetUser": r["target_user"] or "",
+            "placeId": r["place_id"] or "",
+            "jobId": r["job_id"] or "",
+            "direct": bool(r["direct"]),
+            "serverMode": r["server_mode"] or "new",
+            "reason": r["reason"] or "manual",
+            "createdAt": int(r["created_at"] or 0),
+            "ackedAt": int(r["acked_at"] or 0),
+            "ok": bool(r["ok"]),
+            "via": r["via"] or "",
+            "error": r["error"] or "",
+        }
+
+    def teleport_claim(
+        self, conn: sqlite3.Connection, now: int, gsid: str, user: sqlite3.Row | None
+    ) -> list[dict]:
+        """Deliver pending teleport orders to the authenticated target device."""
+        if user is None or not gsid or not GSID_RE.match(gsid):
+            return []
+        name = (user["username"] or "").strip()
+        if not name:
+            return []
+        rows = conn.execute(
+            """SELECT * FROM teleport_orders
+               WHERE acked_at = 0
+                 AND (delivered_at = 0 OR delivered_at <= ?)
+                 AND target_user = ? COLLATE NOCASE
+               ORDER BY id ASC LIMIT 5""",
+            (now - TELEPORT_CLAIM_TIMEOUT, name),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        marks = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE teleport_orders SET delivered_gsid = ?, delivered_at = ? WHERE id IN ({marks})",
+            [gsid, now, *ids],
+        )
+        return [self.teleport_order_public(r) for r in rows]
+
+    def teleport_insert(
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        target_user: str,
+        place: str,
+        job: str,
+        mode: str,
+        direct: bool,
+        reason: str,
+    ) -> int:
+        cur = conn.execute(
+            """INSERT INTO teleport_orders
+               (target_user, place_id, job_id, direct, server_mode, reason, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (target_user, place, job, 1 if direct else 0, mode, reason, now),
+        )
+        conn.execute(
+            """DELETE FROM teleport_orders WHERE acked_at > 0 AND acked_at < ?
+               OR delivered_at > 0 AND delivered_at < ?""",
+            (now - PRESENCE_KEEP, now - PRESENCE_KEEP),
+        )
+        conn.execute(
+            """DELETE FROM teleport_orders WHERE id NOT IN (
+               SELECT id FROM teleport_orders ORDER BY id DESC LIMIT ?)""",
+            (MAX_TELEPORT_ORDERS,),
+        )
+        return int(cur.lastrowid)
+
+    def teleport_after_roll(
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        user: sqlite3.Row | None,
+        gsid: str,
+    ) -> list[dict]:
+        """Advance the armed target counter; on the roll that reaches rollN, queue a launch."""
+        if user is None:
+            return []
+        st = conn.execute("SELECT * FROM teleport_state WHERE id = 1").fetchone()
+        if st is None or not st["armed"]:
+            return []
+        uname = (user["username"] or "").strip()
+        if not uname:
+            return []
+        target = (st["target_user"] or "").strip()
+        if target and target.lower() != uname.lower():
+            return []
+        roll_n = max(1, min(99, int(st["roll_n"] or 1)))
+        done = int(st["done"] or 0) + 1
+        if done < roll_n:
+            conn.execute(
+                "UPDATE teleport_state SET done = ?, updated_at = ? WHERE id = 1",
+                (done, now),
+            )
+            return []
+        conn.execute(
+            "UPDATE teleport_state SET done = ?, armed = 0, fired_at = ?, updated_at = ? WHERE id = 1",
+            (roll_n, now, now),
+        )
+        place = str(st["place_id"] or "")
+        job = str(st["job_id"] or "")
+        mode = str(st["server_mode"] or "new")
+        if (
+            not re.match(r"^\d{5,25}$", place)
+            or (job and not re.match(r"^[A-Za-z0-9_-]{1,64}$", job))
+            or (mode == "normal" and not job)
+        ):
+            return []
+        self.teleport_insert(
+            conn, now, uname, place, job, mode, bool(st["direct"]), "roll"
+        )
+        return self.teleport_claim(conn, now, gsid, user)
+
+    def handle_admin_teleport(self, conn: sqlite3.Connection, data: dict) -> None:
+        user = self.require_admin(conn)
+        now = int(time.time())
+        action = str(data.get("action") or "save").strip().lower()
+        if action not in ("save", "arm", "disarm", "clear", "send"):
+            raise ApiError(400, "Acción de teleport no válida.")
+        raw_target = str(data.get("targetUser") or "").strip()
+        target = self.teleport_target(conn, raw_target, allow_empty=not (
+            action in ("arm", "send") or (action == "save" and bool(raw_target))
+        ))
+        if action == "clear":
+            target = ""
+        if action in ("clear", "disarm"):
+            place, job, mode, roll_n, direct = self.teleport_settings({**self.teleport_state_public(conn), **data})
+        else:
+            place, job, mode, roll_n, direct = self.teleport_settings(data)
+            if action == "save" and not data.get("targetUser"):
+                # Keep the existing target when the client only saved destination fields.
+                state = self.teleport_state_public(conn)
+                if state["targetUser"] and not target:
+                    target = state["targetUser"]
+        if action == "save":
+            st = self.teleport_state_public(conn)
+            if "armed" in data:
+                armed = bool(data.get("armed"))
+                done = 0
+                armed_at = now if armed else 0
+            else:
+                armed = bool(st["armed"])
+                done = int(st["done"] or 0)
+                armed_at = int(st["armedAt"] or 0)
+            fired_at = int(st["firedAt"] or 0)
+        elif action == "arm":
+            armed, done, armed_at, fired_at = True, 0, now, 0
+        else:
+            armed, done, armed_at, fired_at = False, 0, 0, 0
+        conn.execute(
+            """UPDATE teleport_state SET
+                 place_id = ?, job_id = ?, direct = ?, server_mode = ?, roll_n = ?,
+                 target_user = ?, armed = ?, done = ?, armed_at = ?, fired_at = ?,
+                 updated_by = ?, updated_at = ?
+               WHERE id = 1""",
+            (
+                place, job, 1 if direct else 0, mode, roll_n,
+                target, 1 if armed else 0, done, armed_at, fired_at,
+                user["id"], now,
+            ),
+        )
+        orders: list[dict] = []
+        if action == "send":
+            oid = self.teleport_insert(conn, now, target, place, job, mode, direct, "manual")
+            row = conn.execute("SELECT * FROM teleport_orders WHERE id = ?", (oid,)).fetchone()
+            orders.append(self.teleport_order_public(row))
+        conn.commit()
+        self.send_json(
+            200,
+            {"ok": True, "state": self.teleport_state_public(conn), "orders": orders},
+        )
+
+    def handle_teleport_ack(self, conn: sqlite3.Connection, data: dict) -> None:
+        user = self.require_user(conn)
+        now = int(time.time())
+        try:
+            oid = int(data.get("id"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Orden de teleport no válida.")
+        ok = 1 if data.get("ok") else 0
+        via = str(data.get("via") or "")[:32]
+        error = str(data.get("error") or "")[:300]
+        cur = conn.execute(
+            """UPDATE teleport_orders SET acked_at = ?, ok = ?, via = ?, error = ?
+               WHERE id = ? AND target_user = ? COLLATE NOCASE AND acked_at = 0""",
+            (now, ok, via, error, oid, (user["username"] or "").strip()),
+        )
+        conn.commit()
+        self.send_json(200, {"ok": True, "acked": cur.rowcount})
+
+    def handle_admin_teleport_orders(self, conn: sqlite3.Connection) -> None:
+        self.require_admin(conn)
+        now = int(time.time())
+        rows = conn.execute(
+            """SELECT * FROM teleport_orders WHERE created_at >= ?
+               ORDER BY id DESC LIMIT 100""",
+            (now - PRESENCE_KEEP,),
+        ).fetchall()
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "now": now,
+                "state": self.teleport_state_public(conn),
+                "teleportOrders": [self.teleport_order_public(r) for r in rows],
+            },
+        )
 
     def handle_guest_reply(self, conn: sqlite3.Connection, data: dict) -> None:
         gsid = str(data.get("gsid") or "").strip()
@@ -1484,6 +1803,11 @@ class Handler(BaseHTTPRequestHandler):
         # Online rows first, then most recently seen.
         guests.sort(key=lambda x: (not x["online"], -x["lastSeenAt"]))
         users.sort(key=lambda x: (not x["online"], -x["lastSeenAt"]))
+        recent_orders = conn.execute(
+            """SELECT * FROM teleport_orders WHERE created_at >= ?
+               ORDER BY id DESC LIMIT 50""",
+            (now - PRESENCE_KEEP,),
+        ).fetchall()
         self.send_json(
             200,
             {
@@ -1492,6 +1816,8 @@ class Handler(BaseHTTPRequestHandler):
                 "onlineSeconds": PRESENCE_ONLINE,
                 "guests": guests,
                 "users": users,
+                "teleportState": self.teleport_state_public(conn),
+                "teleportOrders": [self.teleport_order_public(r) for r in recent_orders],
             },
         )
 
@@ -1559,16 +1885,22 @@ class Handler(BaseHTTPRequestHandler):
             wanted = self.headers.get("X-Player-Id", "").strip()
         player = self.resolve_player(conn, wanted=wanted, ip=self.client_ip(), create=True)
         roll_type, values, seal, game_id = self.validate_roll(data)
+        raw_gsid = str(data.get("gsid") or "").strip()
+        gsid = raw_gsid if GSID_RE.match(raw_gsid) else ""
+        now = int(time.time())
         cur = conn.execute(
             "INSERT INTO rolls(player_id, roll_type, values_json, seal, game_id, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (player["player_id"], roll_type, json.dumps(values), seal, game_id, int(time.time())),
+            (player["player_id"], roll_type, json.dumps(values), seal, game_id, now),
         )
         # keep only the newest MAX_ROLLS_PER_PLAYER per player
         conn.execute(
             "DELETE FROM rolls WHERE player_id = ? AND id NOT IN ("
             "SELECT id FROM rolls WHERE player_id = ? ORDER BY id DESC LIMIT ?)",
             (player["player_id"], player["player_id"], MAX_ROLLS_PER_PLAYER),
+        )
+        teleport_orders = self.teleport_after_roll(
+            conn, now, self.current_user(conn), gsid
         )
         conn.commit()
         row = conn.execute("SELECT * FROM rolls WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1582,6 +1914,7 @@ class Handler(BaseHTTPRequestHandler):
                 "player": player_public(player),
                 "roll": roll_public(row),
                 "count": total,
+                "teleports": teleport_orders,
             },
         )
 
