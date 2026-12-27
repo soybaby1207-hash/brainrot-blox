@@ -37,10 +37,10 @@ Luego abre `http://127.0.0.1:8080`. La base de datos `brainrot.db` se crea sola.
 - El webhook de Discord también puede guardarse en un `webhook.txt` local (ignorado por git).
 - El despliegue es automático al subir cambios a `main`; el servidor escucha en el puerto que Render asigna.
 
-## Teleport y bridge local
+## Teleport (solo desde la página)
 
-- `bridge.bat` (fuera de este repo) levanta el bridge local en `http://127.0.0.1:7799`. Sirve la misma página `brainrot.html` y hace de proxy para `/api/*` hacia el servidor local (`127.0.0.1:8080`) o, si no está, hacia `https://brainrot-blox.onrender.com`.
 - El destino del Teleport (usuario objetivo, ID de dados objetivo, `rollN`, modo armado y órdenes) vive en el servidor (`teleport_state` + `teleport_orders`), no en el navegador del admin.
-- `Teleport` manual y el disparo automático al llegar a `rollN` encolan una orden para la cuenta objetivo. Cada dispositivo con esa cuenta iniciada la recibe por el poll de presencia (5 s) o en la respuesta de su tirada y lanza Roblox en su propio bridge local; después confirma con `/api/teleport/ack` y el admin lo ve en ACTIVITY.
-- En una página pública HTTPS (Render) Chrome bloquea `fetch`/imagen a `127.0.0.1:7799` por Local Network Access. El dispositivo objetivo confirma la orden y navega en la misma pestaña a `http://127.0.0.1:7799/launch?...&handoff=1`: el bridge lanza Roblox y responde `204 No Content`, y Chrome mantiene la página actual en pantalla sin parpadeo — sin pestaña nueva ni popup.
-- Abrir la página desde el bridge (`http://127.0.0.1:7799/`, lo que hace `bridge.bat`) evita el bloqueo en todos los navegadores y lanza directo por `fetch`.
+- `Teleport` manual y el disparo automático al llegar a `rollN` encolan una orden para la cuenta o el dispositivo objetivo. Cada dispositivo conectado a la página la recibe por el poll de presencia (5 s) o en la respuesta de su tirada; confirma con `/api/teleport/ack` y el admin lo ve en ACTIVITY.
+- No se usa bridge local ni `127.0.0.1`. El objetivo abre Roblox con el lanzador web oficial en la misma pestaña (`https://www.roblox.com/games/start?placeId=...`), sin popup, sin pestaña nueva y sin página de error de localhost. Funciona igual en Render, en LAN y en cualquier PC, móvil o navegador.
+- En el panel, cada visitante (sin login) y cada usuario registrado tienen botón `Teleport`; además se puede buscar por ID de dados o usuario y lanzar `Teleport ahora`.
+- La página `https://brainrot-blox.onrender.com` se sirve con `brainrot.html` y `server.py` de este repo; los cambios de `main` se despliegan al hacer push.
