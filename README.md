@@ -38,7 +38,7 @@ Luego abre `http://127.0.0.1:8080`. La base de datos `brainrot.db` se crea sola.
 
 ## Teleport y bridge local
 
-- `bridge.bat` (fuera de este repo) levanta el bridge local en `http://127.0.0.1:7799`.
-- En Chrome, una página pública HTTPS (Render) no puede hacer ping/fetch a `127.0.0.1` (bloqueo Local Network Access del espacio `loopback`). El Teleport lo resuelve abriendo una pestaña de navegación a `http://127.0.0.1:7799/launch?...&handoff=1`: la pestaña lanza Roblox, avisa al opener con `postMessage` y se cierra.
-- Si el navegador bloquea la pestaña (teleport automático tras una tirada, sin gesto reciente), el Teleport navega en la misma pestaña al bridge y la página del bridge vuelve atrás sola.
-- En Edge y en páginas servidas por el propio bridge (`http://127.0.0.1:7799/`), el ping y el lanzamiento directo siguen usándose sin cambios.
+- `bridge.bat` (fuera de este repo) levanta el bridge local en `http://127.0.0.1:7799`. Sirve la misma página `brainrot.html` y hace de proxy para `/api/*` hacia el servidor local (`127.0.0.1:8080`) o, si no está, hacia `https://brainrot-blox.onrender.com`.
+- El destino del Teleport (usuario objetivo, `rollN`, modo armado y órdenes) vive en el servidor (`teleport_state` + `teleport_orders`), no en el navegador del admin.
+- `Teleport` manual y el disparo automático al llegar a `rollN` encolan una orden para la cuenta objetivo. Cada dispositivo con esa cuenta iniciada la recibe por el poll de presencia (5 s) o en la respuesta de su tirada y lanza Roblox en su propio bridge local; después confirma con `/api/teleport/ack` y el admin lo ve en ACTIVITY.
+- Abrir la página desde el bridge (`http://127.0.0.1:7799/`) evita el bloqueo Local Network Access de Chrome en páginas HTTPS públicas. En Edge, o con permiso de loopback, la página pública funciona igual.
