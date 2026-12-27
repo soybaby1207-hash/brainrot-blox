@@ -1115,6 +1115,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self.send_json(200, {"ok": True, "service": "brainrotblox"})
             return
+        if path in ("/tp-directo.bat", "/activar-tp-silencioso.bat"):
+            bat = HERE / "activar-tp-silencioso.bat"
+            if not bat.is_file():
+                raise ApiError(404, "Falta activar-tp-silencioso.bat junto al servidor.")
+            data = bat.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="activar-tp-silencioso.bat"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.cors_headers()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
 
         conn = db()
         try:
