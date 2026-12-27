@@ -57,6 +57,12 @@ SESSION_TTL = 7 * 24 * 3600
 MAX_PHOTO_CHARS = 400_000  # ~300 KB binary as base64 data URL
 LIVE_TTL = 25.0
 LIVE_TIMEOUT = 8.0
+PLAYER_ID_RE = re.compile(r"^[A-Z0-9]{8}$")
+MAX_ROLL_TYPE_LEN = 32
+MAX_ROLL_SEAL_LEN = 16
+MAX_ROLL_GAME_ID_LEN = 24
+MAX_ROLLS_PER_PLAYER = 2000  # verification returns every kept roll; oldest trimmed past this
+ROLL_TYPES = {"d4", "d6", "d8", "d10", "d12", "d20", "color-dice", "perya-color-game"}
 LIVE_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -296,6 +302,23 @@ def init_db() -> None:
                 created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS players (
+                player_id TEXT PRIMARY KEY,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rolls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                player_id TEXT NOT NULL REFERENCES players(player_id) ON DELETE CASCADE,
+                roll_type TEXT NOT NULL,
+                values_json TEXT NOT NULL,
+                seal TEXT NOT NULL DEFAULT '',
+                game_id TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rolls_player_id ON rolls(player_id, id DESC);
             """
         )
         # migrate older databases that predate photo/platform/handle columns
@@ -394,6 +417,56 @@ def safe_url(raw: str) -> str | None:
     return raw[:300]
 
 
+def make_player_id() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(8))
+
+
+def normalize_player_code(raw: str | None) -> str:
+    # New IDs are 8 plain characters (no BR prefix, no hyphen). Legacy input
+    # like BR-XXXXXXXX is accepted and stripped to the same 8-character code.
+    code = (raw or "").strip().upper().replace(" ", "")
+    if code.startswith("BR-"):
+        code = code[3:]
+    return code.replace("-", "")
+
+
+def clean_ip(raw: str | None) -> str:
+    ip = (raw or "").strip()
+    if not ip:
+        return ""
+    # X-Forwarded-For can be a comma chain; the first entry is the client.
+    ip = ip.split(",", 1)[0].strip()
+    if len(ip) > 64:
+        ip = ip[:64]
+    return ip
+
+
+def player_public(row: sqlite3.Row) -> dict:
+    return {
+        "player_id": row["player_id"],
+        "ip": row["ip"],
+        "created_at": row["created_at"],
+        "last_seen_at": row["last_seen_at"],
+    }
+
+
+def roll_public(row: sqlite3.Row) -> dict:
+    try:
+        values = json.loads(row["values_json"])
+    except (TypeError, ValueError):
+        values = []
+    return {
+        "id": row["id"],
+        "player_id": row["player_id"],
+        "type": row["roll_type"],
+        "values": values if isinstance(values, list) else [],
+        "seal": row["seal"],
+        "gameId": row["game_id"],
+        "t": row["created_at"] * 1000,
+    }
+
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -489,6 +562,143 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, "Solo el administrador puede hacer esto.")
         return user
 
+    # ---------- players / roll history ----------
+    def client_ip(self) -> str:
+        # Behind Render/Cloudflare the socket peer is the proxy, so trust the
+        # forwarding headers those put in front of every proxied request.
+        for header in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"):
+            ip = clean_ip(self.headers.get(header))
+            if ip:
+                return ip
+        return clean_ip(self.client_address[0] if self.client_address else "")
+
+    def resolve_player(
+        self, conn: sqlite3.Connection, wanted: str = "", ip: str = "", create: bool = True
+    ) -> sqlite3.Row | None:
+        wanted = normalize_player_code(wanted)
+        if wanted and not PLAYER_ID_RE.match(wanted):
+            raise ApiError(400, "ID de jugador no válido (8 letras o números, sin guiones).")
+        now = int(time.time())
+        row = None
+        if wanted:
+            row = conn.execute("SELECT * FROM players WHERE player_id = ?", (wanted,)).fetchone()
+            if row is None:
+                # Legacy rows stored as BR-XXXXXXXX still resolve to the plain code.
+                row = conn.execute(
+                    "SELECT * FROM players WHERE player_id = ?", ("BR-" + wanted,)
+                ).fetchone()
+        if row is None and not wanted and ip:
+            # First visit without a stored ID: same IP gets the same history back.
+            row = conn.execute(
+                "SELECT * FROM players WHERE ip = ? ORDER BY last_seen_at DESC LIMIT 1", (ip,)
+            ).fetchone()
+        if row is not None:
+            legacy_id = row["player_id"]
+            plain_id = normalize_player_code(legacy_id)
+            if PLAYER_ID_RE.match(plain_id) and plain_id != legacy_id:
+                existing = conn.execute(
+                    "SELECT * FROM players WHERE player_id = ?", (plain_id,)
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "UPDATE players SET player_id = ? WHERE player_id = ?", (plain_id, legacy_id)
+                    )
+                    conn.execute(
+                        "UPDATE rolls SET player_id = ? WHERE player_id = ?", (plain_id, legacy_id)
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE rolls SET player_id = ? WHERE player_id = ?", (plain_id, legacy_id)
+                    )
+                    conn.execute("DELETE FROM players WHERE player_id = ?", (legacy_id,))
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM players WHERE player_id = ?", (plain_id,)
+                ).fetchone()
+            if ip and row["ip"] != ip:
+                conn.execute(
+                    "UPDATE players SET ip = ?, user_agent = ?, last_seen_at = ? WHERE player_id = ?",
+                    (ip, self.headers.get("User-Agent", "")[:200], now, row["player_id"]),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM players WHERE player_id = ?", (row["player_id"],)
+                ).fetchone()
+            else:
+                conn.execute(
+                    "UPDATE players SET last_seen_at = ? WHERE player_id = ?", (now, row["player_id"])
+                )
+                conn.commit()
+            return row
+        if wanted and not create:
+            return None
+        if wanted:
+            # A client-supplied ID that never existed is adopted with this IP.
+            pid = wanted
+        else:
+            pid = ""
+            for _ in range(8):
+                cand = make_player_id()
+                if conn.execute("SELECT 1 FROM players WHERE player_id = ?", (cand,)).fetchone() is None:
+                    pid = cand
+                    break
+            if not pid:
+                raise ApiError(500, "No se pudo crear el ID de jugador.")
+        conn.execute(
+            "INSERT INTO players(player_id, ip, user_agent, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+            (pid, ip, self.headers.get("User-Agent", "")[:200], now, now),
+        )
+        conn.commit()
+        return conn.execute("SELECT * FROM players WHERE player_id = ?", (pid,)).fetchone()
+
+    def rolls_for(
+        self, conn: sqlite3.Connection, player_id: str, limit: int | None = None
+    ) -> list[dict]:
+        # None means "every roll kept for this player" (up to MAX_ROLLS_PER_PLAYER).
+        if limit is None:
+            bound = MAX_ROLLS_PER_PLAYER
+        else:
+            bound = max(1, min(MAX_ROLLS_PER_PLAYER, int(limit)))
+        rows = conn.execute(
+            "SELECT * FROM rolls WHERE player_id = ? ORDER BY id DESC LIMIT ?", (player_id, bound)
+        ).fetchall()
+        return [roll_public(r) for r in rows]
+
+    def find_player_for_code(self, conn: sqlite3.Connection, raw: str) -> str | None:
+        # Accept an 8-character player ID or the game ID printed on a roll.
+        code = normalize_player_code(raw)
+        if PLAYER_ID_RE.match(code):
+            return code
+        if re.match(r"^[A-Z0-9]{4,24}$", code):
+            row = conn.execute(
+                "SELECT player_id FROM rolls WHERE game_id = ? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+                (code,),
+            ).fetchone()
+            if row is not None:
+                return row["player_id"]
+        return None
+
+    def validate_roll(self, data: dict) -> tuple[str, list[int], str, str]:
+        roll_type = str(data.get("type", "")).strip()
+        if roll_type not in ROLL_TYPES:
+            raise ApiError(400, "Tipo de dado no válido.")
+        raw_values = data.get("values")
+        if not isinstance(raw_values, list) or not raw_values or len(raw_values) > 100:
+            raise ApiError(400, "Tirada sin valores válidos (1-100 dados).")
+        values: list[int] = []
+        lo, hi = (0, 9) if roll_type == "d10" else (1, 6 if roll_type in ("color-dice", "perya-color-game") else int(roll_type[1:]))
+        for v in raw_values:
+            if isinstance(v, bool) or not isinstance(v, int) or v < lo or v > hi:
+                raise ApiError(400, "Valor de dado fuera de rango.")
+            values.append(v)
+        seal = str(data.get("seal", "")).strip()
+        if len(seal) > MAX_ROLL_SEAL_LEN or (seal and not re.match(r"^[A-Za-z0-9]+$", seal)):
+            raise ApiError(400, "Sello no válido.")
+        game_id = str(data.get("gameId", "")).strip()
+        if len(game_id) > MAX_ROLL_GAME_ID_LEN or (game_id and not re.match(r"^[A-Za-z0-9]+$", game_id)):
+            raise ApiError(400, "ID de juego no válido.")
+        return roll_type, values, seal, game_id
+
     # ---------- routes ----------
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -536,6 +746,65 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             items[i]["live"] = None
                 self.send_json(200, {"ok": True, "creators": items})
+                return
+            if path in ("/api/player", "/api/identity"):
+                qs = parse_qs(urlparse(self.path).query)
+                wanted = (
+                    (qs.get("id") or qs.get("player_id") or [""])[0]
+                    or self.headers.get("X-Player-Id", "")
+                    or (qs.get("player") or [""])[0]
+                ).strip()
+                ip = self.client_ip()
+                create = (qs.get("create") or ["1"])[0] != "0"
+                row = self.resolve_player(conn, wanted=wanted, ip=ip, create=create)
+                if row is None:
+                    raise ApiError(404, "Jugador no encontrado.")
+                limit = None
+                if qs.get("limit") and qs["limit"][0] not in ("", "0", "all"):
+                    try:
+                        limit = int(qs["limit"][0])
+                    except ValueError:
+                        raise ApiError(400, "Límite no válido.")
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "player": player_public(row),
+                        "rolls": self.rolls_for(conn, row["player_id"], limit),
+                    },
+                )
+                return
+            if path in ("/api/rolls", "/api/history"):
+                qs = parse_qs(urlparse(self.path).query)
+                wanted = (
+                    (qs.get("id") or qs.get("player_id") or [""])[0]
+                    or self.headers.get("X-Player-Id", "")
+                ).strip()
+                if not wanted:
+                    raise ApiError(400, "Falta el ID de jugador.")
+                limit = None
+                if qs.get("limit") and qs["limit"][0] not in ("", "0", "all"):
+                    try:
+                        limit = int(qs["limit"][0])
+                    except ValueError:
+                        raise ApiError(400, "Límite no válido.")
+                player_code = self.find_player_for_code(conn, wanted)
+                if player_code is None:
+                    code = normalize_player_code(wanted)
+                    if PLAYER_ID_RE.match(code) or re.match(r"^[A-Z0-9]{4,24}$", code):
+                        raise ApiError(404, "ID no encontrado. Revisa el ID (8 letras o números, sin guiones).")
+                    raise ApiError(400, "ID no válido. Usa un ID de jugador de 8 caracteres o un GAME ID de una tirada.")
+                row = self.resolve_player(conn, wanted=player_code, ip=self.client_ip(), create=False)
+                if row is None:
+                    raise ApiError(404, "ID no encontrado. Revisa el ID (8 letras o números, sin guiones).")
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "player": player_public(row),
+                        "rolls": self.rolls_for(conn, row["player_id"], limit),
+                    },
+                )
                 return
             if path == "/api/me":
                 user = self.current_user(conn)
@@ -590,6 +859,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/creators":
                 self.handle_add_creator(conn, data)
+                return
+            if path in ("/api/player", "/api/identity"):
+                wanted = str(data.get("player_id") or data.get("id") or "").strip()
+                if not wanted:
+                    wanted = self.headers.get("X-Player-Id", "").strip()
+                row = self.resolve_player(conn, wanted=wanted, ip=self.client_ip(), create=True)
+                limit = data.get("limit")
+                if limit not in (None, "", 0, "0", "all"):
+                    try:
+                        limit = int(limit)
+                    except (TypeError, ValueError):
+                        raise ApiError(400, "Límite no válido.")
+                else:
+                    limit = None
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "player": player_public(row),
+                        "rolls": self.rolls_for(conn, row["player_id"], limit),
+                    },
+                )
+                return
+            if path in ("/api/rolls", "/api/history"):
+                self.handle_add_roll(conn, data)
                 return
             raise ApiError(404, "No encontrado")
         finally:
@@ -725,6 +1019,38 @@ class Handler(BaseHTTPRequestHandler):
         creator = creator_public(row)
         creator["live"] = check_live(creator["platform"], creator["handle"], creator["url"])
         self.send_json(201, {"ok": True, "creator": creator})
+
+    def handle_add_roll(self, conn: sqlite3.Connection, data: dict) -> None:
+        wanted = str(data.get("player_id") or data.get("id") or "").strip()
+        if not wanted:
+            wanted = self.headers.get("X-Player-Id", "").strip()
+        player = self.resolve_player(conn, wanted=wanted, ip=self.client_ip(), create=True)
+        roll_type, values, seal, game_id = self.validate_roll(data)
+        cur = conn.execute(
+            "INSERT INTO rolls(player_id, roll_type, values_json, seal, game_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (player["player_id"], roll_type, json.dumps(values), seal, game_id, int(time.time())),
+        )
+        # keep only the newest MAX_ROLLS_PER_PLAYER per player
+        conn.execute(
+            "DELETE FROM rolls WHERE player_id = ? AND id NOT IN ("
+            "SELECT id FROM rolls WHERE player_id = ? ORDER BY id DESC LIMIT ?)",
+            (player["player_id"], player["player_id"], MAX_ROLLS_PER_PLAYER),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM rolls WHERE id = ?", (cur.lastrowid,)).fetchone()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM rolls WHERE player_id = ?", (player["player_id"],)
+        ).fetchone()[0]
+        self.send_json(
+            201,
+            {
+                "ok": True,
+                "player": player_public(player),
+                "roll": roll_public(row),
+                "count": total,
+            },
+        )
 
 
 def main() -> None:
