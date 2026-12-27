@@ -404,7 +404,7 @@ body.bb-rolling footer.od-prose {
   padding:7px 12px;color:#fff;font-family:Marvin,Arial,sans-serif;font-size:13px;cursor:pointer}
 .bb-form button:hover,.bb-login-form button.bb-go:hover{background:rgba(255,255,255,.28)}
 .bb-login-form{display:flex;flex-direction:column;gap:10px;margin-top:6px}
-.bb-login-err{color:#ff8a8a;font-family:Arial,sans-serif;font-size:13px;margin:0;min-height:1.2em}
+.bb-login-err{color:#ff8a8a;font-family:Arial,sans-serif;font-size:13px;margin:0;min-height:1.2em} .bb-acct-switch{font-family:Arial,sans-serif;font-size:13px;color:rgba(255,255,255,.75);text-align:center;margin:2px 0 0} .bb-acct-switch button{background:none;border:none;color:var(--accent-soft,#48cae4);font:inherit;font-weight:700;cursor:pointer;text-decoration:underline;text-underline-offset:2px;padding:0 2px}
 
 /* online pill + history dice without center dot */
 .bb-online{width:100%;margin-top:10px;text-align:center}
@@ -528,18 +528,26 @@ body.bb-rolling .od-swap{opacity:0;pointer-events:none}
   document.body.className = 'od-body wp-' + wp;
 })();
 </script>
-<dialog class="od-games" id="loginDialog" aria-label="Iniciar sesión">
+<dialog class="od-games" id="loginDialog" aria-label="Tu cuenta">
   <div class="od-games-inner od-panel" style="max-width:380px">
     <div class="od-games-head">
-      <h2 class="od-heading flex-1" style="font-size:18px">Iniciar sesión</h2>
+      <h2 class="od-heading flex-1" id="loginTitle" style="font-size:18px">Iniciar sesión</h2>
       <button type="button" class="od-games-close" aria-label="Close" data-close-login>✕</button>
     </div>
-    <p class="bb-acct-sub">Entra con tu cuenta.</p>
+    <div class="bb-acct-tabs" role="tablist" aria-label="Cuenta">
+      <button type="button" class="bb-acct-tab on" id="authTabLogin" role="tab" aria-selected="true">Iniciar sesión</button>
+      <button type="button" class="bb-acct-tab" id="authTabSignup" role="tab" aria-selected="false">Crear cuenta</button>
+    </div>
+    <p class="bb-acct-sub" id="loginSub">Entra con tu cuenta.</p>
     <form class="bb-login-form" id="loginForm" autocomplete="off">
+      <input id="signupUser" type="text" maxlength="24" placeholder="Nombre de usuario (2-24 letras, números o _)" autocomplete="username" hidden />
+      <input id="signupEmail" type="email" maxlength="120" placeholder="Email" autocomplete="email" hidden />
       <input id="loginUser" type="text" placeholder="Usuario o email" autocomplete="username" required />
       <input id="loginPass" type="password" placeholder="Contraseña" autocomplete="current-password" required />
+      <input id="loginPass2" type="password" placeholder="Repite la contraseña" autocomplete="new-password" hidden />
       <p class="bb-login-err" id="loginErr" role="alert"></p>
       <button type="submit" class="bb-go" id="loginSubmit">Entrar</button>
+      <p class="bb-acct-switch"><span id="acctSwitchText">¿No tienes cuenta?</span> <button type="button" id="acctSwitchBtn">Crear cuenta</button></p>
     </form>
   </div>
 </dialog>
@@ -2236,17 +2244,59 @@ if (state.history.length) {
   setInterval(function () { if (!document.hidden) loadCreators(); }, 30000);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) loadCreators(); });
 
-  /* ---- single real login (server-side accounts only) ---- */
+  /* ---- single dialog, two modes: login / create account (server-backed) ---- */
   const loginSubmit = $('#loginSubmit');
+  const authFields = {
+    user: $('#signupUser'), email: $('#signupEmail'), pass2: $('#loginPass2'),
+    ident: $('#loginUser'), pass: $('#loginPass')
+  };
+  let authMode = 'login';
   function setBusy(b) {
     loginSubmit.disabled = !!b;
-    loginSubmit.textContent = b ? 'Entrando…' : 'Entrar';
+    const label = authMode === 'signup' ? 'Crear cuenta' : 'Entrar';
+    loginSubmit.textContent = b ? (authMode === 'signup' ? 'Creando…' : 'Entrando…') : label;
   }
+  function setAuthMode(mode) {
+    authMode = mode === 'signup' ? 'signup' : 'login';
+    const su = authMode === 'signup';
+    authFields.user.hidden = !su; authFields.user.required = su;
+    authFields.email.hidden = !su; authFields.email.required = su;
+    authFields.pass2.hidden = !su; authFields.pass2.required = su;
+    authFields.ident.hidden = su; authFields.ident.required = !su;
+    authFields.ident.placeholder = 'Usuario o email';
+    authFields.pass.placeholder = su ? 'Contraseña (mínimo 4 caracteres)' : 'Contraseña';
+    authFields.pass.autocomplete = su ? 'new-password' : 'current-password';
+    $('#loginTitle').textContent = su ? 'Crear cuenta' : 'Iniciar sesión';
+    $('#loginSub').textContent = su ? 'Crea tu cuenta para guardar tu historial.' : 'Entra con tu cuenta.';
+    $('#acctSwitchText').textContent = su ? '¿Ya tienes cuenta?' : '¿No tienes cuenta?';
+    $('#acctSwitchBtn').textContent = su ? 'Iniciar sesión' : 'Crear cuenta';
+    $('#authTabLogin').classList.toggle('on', !su);
+    $('#authTabLogin').setAttribute('aria-selected', String(!su));
+    $('#authTabSignup').classList.toggle('on', su);
+    $('#authTabSignup').setAttribute('aria-selected', String(su));
+    loginErr.textContent = '';
+    loginForm.reset();
+    setBusy(false);
+  }
+  $('#authTabLogin').addEventListener('click', function () {
+    if (authMode === 'login') return;
+    setAuthMode('login');
+    authFields.ident.focus();
+  });
+  $('#authTabSignup').addEventListener('click', function () {
+    if (authMode === 'signup') return;
+    setAuthMode('signup');
+    authFields.user.focus();
+  });
   function paintLogin() {
     const nm = displayName();
     loginBtn.textContent = nm ? nm + ' · Salir' : 'Entrar';
     renderCreators();
   }
+  $('#acctSwitchBtn').addEventListener('click', function () {
+    setAuthMode(authMode === 'signup' ? 'login' : 'signup');
+    (authMode === 'signup' ? authFields.user : authFields.ident).focus();
+  });
   loginBtn.addEventListener('click', async function () {
     if (admin || sessionUser) {
       const old = token;
@@ -2255,11 +2305,9 @@ if (state.history.length) {
       if (old && apiOnline) { try { await api('/api/logout', { method: 'POST' }); } catch (e) { } }
       paintLogin();
     } else {
-      loginErr.textContent = '';
-      loginForm.reset();
-      setBusy(false);
+      setAuthMode('login');
       loginDialog.showModal();
-      $('#loginUser').focus();
+      authFields.ident.focus();
     }
   });
   loginDialog.addEventListener('click', function (e) {
@@ -2268,8 +2316,33 @@ if (state.history.length) {
   loginForm.addEventListener('submit', async function (e) {
     e.preventDefault();
     loginErr.textContent = '';
-    const rawId = $('#loginUser').value.trim();
-    const pass = $('#loginPass').value;
+    const su = authMode === 'signup';
+    const pass = authFields.pass.value;
+    if (su) {
+      const username = authFields.user.value.trim();
+      const email = authFields.email.value.trim();
+      if (!/^[A-Za-z0-9_]{2,24}$/.test(username)) { loginErr.textContent = 'Usuario: 2-24 letras, números o guion bajo.'; return; }
+      if (!/^[^\s@]{2,64}@[^\s@]{2,64}\.[^\s@]{2,16}$/.test(email)) { loginErr.textContent = 'Pon un email válido.'; return; }
+      if (pass.length < 4) { loginErr.textContent = 'La contraseña debe tener al menos 4 caracteres.'; return; }
+      if (pass !== authFields.pass2.value) { loginErr.textContent = 'Las contraseñas no coinciden.'; return; }
+      setBusy(true);
+      try {
+        const r = await api('/api/signup', { method: 'POST', body: { username: username, email: email, password: pass } });
+        token = r.token; setStored('bb-token', token);
+        applyUser(r.user);
+        loginDialog.close();
+        paintLogin();
+        loadCreators();
+      } catch (err) {
+        loginErr.textContent = err.message === 'offline'
+          ? 'Servidor no disponible. Arranca server.bat y abre http://127.0.0.1:8080.'
+          : (err.message || 'No se pudo crear la cuenta.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const rawId = authFields.ident.value.trim();
     if (!rawId || !pass) { loginErr.textContent = 'Usuario y contraseña obligatorios.'; return; }
     setBusy(true);
     try {
