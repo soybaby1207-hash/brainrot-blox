@@ -35,7 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 HOST = os.environ.get("BRAINROT_HOST", "0.0.0.0")
-PORT = int(os.environ.get("BRAINROT_PORT", "8080"))
+PORT = int(os.environ.get("BRAINROT_PORT") or os.environ.get("PORT") or "8080")
 HERE = Path(__file__).resolve().parent
 DOWNLOAD_PAGE = Path(r"C:\Users\pcdem\Downloads\BRAINROT BLOX – Roll Virtual Dice Online (1).html")
 DEFAULT_PAGE = (
