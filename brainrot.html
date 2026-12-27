@@ -998,36 +998,6 @@ body.bb-rolling .od-swap{opacity:0;pointer-events:none}
       }).observe(document.documentElement,{childList:true,subtree:true});
     });
   }catch(e){}
-  function tpInstallBanner(){
-    try{
-      if(/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent||'')) return;
-      if(localStorage.getItem('brTpDirect')) return;
-      if(document.getElementById('br-tp-install')) return;
-      var box=document.createElement('div');
-      box.id='br-tp-install';
-      box.style.cssText='position:fixed;right:14px;bottom:14px;z-index:2147483647;max-width:280px;padding:12px 34px 12px 14px;border-radius:12px;background:#111319;color:#e8e8ee;border:1px solid #4c4cff;box-shadow:0 8px 30px rgba(0,0,0,.45);font:13px/1.45 Arial,sans-serif;';
-      var msg=document.createElement('div');
-      msg.textContent='Para que el teleport abra Roblox directo en este PC sin el cartel del navegador:';
-      var btn=document.createElement('a');
-      btn.href='/tp-directo.bat';
-      btn.download='activar-tp-silencioso.bat';
-      btn.textContent='Activar TP directo (una vez)';
-      btn.style.cssText='display:inline-block;margin-top:8px;padding:7px 11px;border-radius:8px;background:#4c4cff;color:#fff;text-decoration:none;font-weight:bold;';
-      btn.onclick=function(){
-        try{localStorage.setItem('brTpDirect','1');}catch(e){}
-        msg.textContent='Ejecutalo como administrador, reinicia el navegador y recarga esta pagina.';
-        btn.remove();
-      };
-      var x=document.createElement('span');
-      x.textContent='\u00d7';
-      x.style.cssText='position:absolute;right:10px;top:6px;cursor:pointer;font-size:18px;line-height:1;color:#aaa;';
-      x.onclick=function(){try{localStorage.setItem('brTpDirect','1');}catch(e){} box.remove();};
-      box.appendChild(msg); box.appendChild(btn); box.appendChild(x);
-      document.body.appendChild(box);
-    }catch(e){}
-  }
-  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',tpInstallBanner);
-  else tpInstallBanner();
 })();
 </script>
 </body>
