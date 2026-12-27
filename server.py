@@ -378,6 +378,7 @@ def init_db() -> None:
                 email TEXT NOT NULL DEFAULT '',
                 user_agent TEXT NOT NULL DEFAULT '',
                 page TEXT NOT NULL DEFAULT '',
+                player_id TEXT NOT NULL DEFAULT '',
                 first_seen_at INTEGER NOT NULL,
                 last_seen_at INTEGER NOT NULL
             );
@@ -394,6 +395,12 @@ def init_db() -> None:
                 replied_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_admin_messages_gsid ON admin_messages(gsid, id);
+            CREATE TABLE IF NOT EXISTS admin_hidden (
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL COLLATE NOCASE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (kind, key)
+            );
             CREATE TABLE IF NOT EXISTS teleport_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 place_id TEXT NOT NULL DEFAULT '',
@@ -402,6 +409,7 @@ def init_db() -> None:
                 server_mode TEXT NOT NULL DEFAULT 'new',
                 roll_n INTEGER NOT NULL DEFAULT 2,
                 target_user TEXT NOT NULL DEFAULT '',
+                target_player_id TEXT NOT NULL DEFAULT '',
                 armed INTEGER NOT NULL DEFAULT 0,
                 done INTEGER NOT NULL DEFAULT 0,
                 armed_at INTEGER NOT NULL DEFAULT 0,
@@ -412,6 +420,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS teleport_orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 target_user TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+                target_player_id TEXT NOT NULL DEFAULT '',
                 place_id TEXT NOT NULL,
                 job_id TEXT NOT NULL DEFAULT '',
                 direct INTEGER NOT NULL DEFAULT 1,
@@ -425,8 +434,22 @@ def init_db() -> None:
                 via TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT ''
             );
-            CREATE INDEX IF NOT EXISTS idx_teleport_orders_target ON teleport_orders(target_user, acked_at, id);
+            CREATE INDEX IF NOT EXISTS idx_teleport_orders_target_old ON teleport_orders(target_user, acked_at, id);
             """
+        )
+        # Migrate databases created before per-device targets and panel hides.
+        for table, want_cols in (
+            ("presence", (("player_id", "TEXT NOT NULL DEFAULT ''"),)),
+            ("teleport_state", (("target_player_id", "TEXT NOT NULL DEFAULT ''"),)),
+            ("teleport_orders", (("target_player_id", "TEXT NOT NULL DEFAULT ''"),)),
+        ):
+            have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for col_name, col_def in want_cols:
+                if col_name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_presence_player ON presence(player_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_teleport_orders_pid ON teleport_orders(target_player_id, acked_at, id)"
         )
         conn.execute(
             "INSERT OR IGNORE INTO teleport_state(id, updated_at) VALUES (1, ?)",
@@ -955,11 +978,8 @@ class Handler(BaseHTTPRequestHandler):
                 row = conn.execute(
                     "SELECT * FROM players WHERE player_id = ?", ("BR-" + wanted,)
                 ).fetchone()
-        if row is None and not wanted and ip:
-            # First visit without a stored ID: same IP gets the same history back.
-            row = conn.execute(
-                "SELECT * FROM players WHERE ip = ? ORDER BY last_seen_at DESC LIMIT 1", (ip,)
-            ).fetchone()
+        # No IP fallback: two browsers behind the same NAT (or two profiles on
+        # one PC) must keep separate dice IDs so a Teleport by ID hits one device.
         if row is not None:
             legacy_id = row["player_id"]
             plain_id = normalize_player_code(legacy_id)
@@ -1198,6 +1218,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/admin/presence":
                 self.handle_admin_presence(conn)
                 return
+            if path == "/api/admin/panel/lookup":
+                qs = parse_qs(urlparse(self.path).query)
+                self.handle_admin_panel_lookup(conn, qs)
+                return
             if path == "/api/admin/teleport":
                 self.handle_admin_teleport_orders(conn)
                 return
@@ -1283,16 +1307,22 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             conn = db()
             try:
-                m = re.match(r"^/api/creators/(\d+)$", path)
-                if not m:
-                    raise ApiError(404, "No encontrado")
                 self.require_admin(conn)
-                cid = int(m.group(1))
-                cur = conn.execute("DELETE FROM creators WHERE id = ?", (cid,))
-                conn.commit()
-                if cur.rowcount == 0:
-                    raise ApiError(404, "Creador no encontrado")
-                self.send_json(200, {"ok": True})
+                m = re.match(r"^/api/creators/(\d+)$", path)
+                if m:
+                    cid = int(m.group(1))
+                    cur = conn.execute("DELETE FROM creators WHERE id = ?", (cid,))
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        raise ApiError(404, "Creador no encontrado")
+                    self.send_json(200, {"ok": True})
+                    return
+                # Same action the X button on a row performs: drop that device's
+                # live row/messages and hide a registered account from the lists.
+                if path == "/api/admin/panel/entry":
+                    self.handle_admin_panel_remove(conn, parse_qs(urlparse(self.path).query))
+                    return
+                raise ApiError(404, "No encontrado")
             finally:
                 conn.close()
         except ApiError as err:
@@ -1378,12 +1408,19 @@ class Handler(BaseHTTPRequestHandler):
         user = self.current_user(conn)
         ua = self.headers.get("User-Agent", "")[:300]
         page = str(data.get("page") or "")[:300]
+        pid = normalize_player_code(data.get("player_id"))
+        if PLAYER_ID_RE.match(pid):
+            prow = self.resolve_player(conn, wanted=pid, ip=ip, create=True)
+            pid = prow["player_id"] if prow is not None else ""
+        else:
+            pid = ""
         conn.execute(
-            """INSERT INTO presence(gsid, ip, user_id, username, email, user_agent, page, first_seen_at, last_seen_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO presence(gsid, ip, user_id, username, email, user_agent, page, player_id, first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(gsid) DO UPDATE SET
                  ip=excluded.ip, user_id=excluded.user_id, username=excluded.username,
                  email=excluded.email, user_agent=excluded.user_agent, page=excluded.page,
+                 player_id=CASE WHEN excluded.player_id <> '' THEN excluded.player_id ELSE presence.player_id END,
                  last_seen_at=excluded.last_seen_at""",
             (
                 gsid,
@@ -1393,6 +1430,7 @@ class Handler(BaseHTTPRequestHandler):
                 user["email"] if user else "",
                 ua,
                 page,
+                pid,
                 now,
                 now,
             ),
@@ -1411,7 +1449,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         if secrets.randbelow(40) == 0:
             self._prune_presence(conn, now)
-        teleports = self.teleport_claim(conn, now, gsid, user)
+        teleports = self.teleport_claim(conn, now, gsid, user, pid)
         conn.commit()
         geo_cached(conn, ip)
         pending = [
@@ -1449,25 +1487,74 @@ class Handler(BaseHTTPRequestHandler):
         direct = bool(data.get("direct", True))
         return place, job, mode, roll_n, direct
 
-    def teleport_target(self, conn: sqlite3.Connection, raw: str, allow_empty: bool = True) -> str:
-        name = str(raw or "").strip()
-        if not name:
-            if allow_empty:
-                return ""
-            raise ApiError(400, "Selecciona un usuario registrado como objetivo.")
+    def teleport_player_row(self, conn: sqlite3.Connection, raw_pid: str) -> sqlite3.Row | None:
+        pid = normalize_player_code(raw_pid)
+        if not PLAYER_ID_RE.match(pid):
+            raise ApiError(400, "ID de dados inválido (8 letras o números, sin guiones).")
         row = conn.execute(
-            "SELECT username FROM users WHERE username = ? COLLATE NOCASE", (name,)
+            "SELECT player_id FROM players WHERE player_id = ?", (pid,)
         ).fetchone()
         if row is None:
+            # A typed ID may not have rolled yet, so it gets a row on first use.
+            row = self.resolve_player(conn, wanted=pid, ip="", create=True)
+        return row
+
+    def teleport_player_owner(self, conn: sqlite3.Connection, pid: str) -> str:
+        """Registered username whose live presence last carried this dice ID."""
+        if not pid:
+            return ""
+        row = conn.execute(
+            """SELECT u.username FROM presence p
+               JOIN users u ON u.id = p.user_id
+               WHERE p.player_id = ? AND p.user_id IS NOT NULL
+               ORDER BY p.last_seen_at DESC LIMIT 1""",
+            (pid,),
+        ).fetchone()
+        return row["username"] if row is not None else ""
+
+    def teleport_target_pair(
+        self, conn: sqlite3.Connection, raw_user: str = "", raw_pid: str = ""
+    ) -> tuple[str, str]:
+        """Resolve a target by registered username or by dice (player) ID."""
+        pid = normalize_player_code(raw_pid) if raw_pid else ""
+        if pid:
+            prow = self.teleport_player_row(conn, pid)
+            if prow is None:
+                raise ApiError(404, "Ese ID de dados no existe.")
+            return self.teleport_player_owner(conn, prow["player_id"]), prow["player_id"]
+        name = str(raw_user or "").strip()
+        if not name:
+            return "", ""
+        row = conn.execute(
+            "SELECT id, username FROM users WHERE username = ? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if row is None:
+            # A dice ID typed into the same target field resolves as an ID.
+            norm = normalize_player_code(name)
+            if PLAYER_ID_RE.match(norm):
+                prow = self.teleport_player_row(conn, norm)
+                if prow is None:
+                    raise ApiError(404, "Ese usuario o ID de dados no existe.")
+                return self.teleport_player_owner(conn, prow["player_id"]), prow["player_id"]
             raise ApiError(404, "Ese usuario no está registrado.")
-        return row["username"]
+        # Username targets follow the account on any device; only explicit dice
+        # IDs lock the order to the device carrying that player_id.
+        return row["username"], ""
+
+    def teleport_target(self, conn: sqlite3.Connection, raw: str, allow_empty: bool = True) -> str:
+        if not str(raw or "").strip() and allow_empty:
+            return ""
+        name, _pid = self.teleport_target_pair(conn, raw_user=str(raw or ""))
+        if not name:
+            raise ApiError(400, "Selecciona un usuario registrado o un ID de dados como objetivo.")
+        return name
 
     def teleport_state_public(self, conn: sqlite3.Connection) -> dict:
         r = conn.execute("SELECT * FROM teleport_state WHERE id = 1").fetchone()
         if r is None:
             return {
                 "placeId": "", "jobId": "", "direct": True, "serverMode": "new",
-                "rollN": 2, "targetUser": "", "armed": False, "done": 0,
+                "rollN": 2, "targetUser": "", "targetPlayerId": "", "armed": False, "done": 0,
                 "armedAt": 0, "firedAt": 0, "updatedAt": 0,
             }
         return {
@@ -1477,6 +1564,7 @@ class Handler(BaseHTTPRequestHandler):
             "serverMode": r["server_mode"] or "new",
             "rollN": int(r["roll_n"] or 2),
             "targetUser": r["target_user"] or "",
+            "targetPlayerId": r["target_player_id"] or "",
             "armed": bool(r["armed"]),
             "done": int(r["done"] or 0),
             "armedAt": int(r["armed_at"] or 0),
@@ -1488,6 +1576,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "id": int(r["id"]),
             "targetUser": r["target_user"] or "",
+            "targetPlayerId": r["target_player_id"] or "",
             "placeId": r["place_id"] or "",
             "jobId": r["job_id"] or "",
             "direct": bool(r["direct"]),
@@ -1501,21 +1590,50 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def teleport_claim(
-        self, conn: sqlite3.Connection, now: int, gsid: str, user: sqlite3.Row | None
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        gsid: str,
+        user: sqlite3.Row | None,
+        player_id: str = "",
     ) -> list[dict]:
-        """Deliver pending teleport orders to the authenticated target device."""
-        if user is None or not gsid or not GSID_RE.match(gsid):
+        """Deliver pending teleport orders to the target's own device."""
+        if not gsid or not GSID_RE.match(gsid):
             return []
-        name = (user["username"] or "").strip()
-        if not name:
+        uname = (user["username"] or "").strip() if user is not None else ""
+        pid = normalize_player_code(player_id)
+        if not PLAYER_ID_RE.match(pid):
+            pid = ""
+        clauses: list[str] = []
+        params: list[object] = []
+        if uname:
+            clauses.append("(target_player_id = '' AND target_user = ? COLLATE NOCASE)")
+            params.append(uname)
+        if pid:
+            own = conn.execute(
+                "SELECT player_id FROM presence WHERE gsid = ?", (gsid,)
+            ).fetchone()
+            own_pid = normalize_player_code(own["player_id"]) if own is not None else ""
+            owns_pid = own_pid == pid
+            if not owns_pid and uname:
+                owns_pid = conn.execute(
+                    """SELECT 1 FROM presence p JOIN users u ON u.id = p.user_id
+                       WHERE p.player_id = ? AND u.username = ? COLLATE NOCASE
+                       LIMIT 1""",
+                    (pid, uname),
+                ).fetchone() is not None
+            if owns_pid:
+                clauses.append("(target_player_id <> '' AND target_player_id = ?)")
+                params.append(pid)
+        if not clauses:
             return []
         rows = conn.execute(
-            """SELECT * FROM teleport_orders
-               WHERE acked_at = 0
-                 AND (delivered_at = 0 OR delivered_at <= ?)
-                 AND target_user = ? COLLATE NOCASE
-               ORDER BY id ASC LIMIT 5""",
-            (now - TELEPORT_CLAIM_TIMEOUT, name),
+            f"""SELECT * FROM teleport_orders
+                WHERE acked_at = 0
+                  AND (delivered_at = 0 OR delivered_at <= ?)
+                  AND ({" OR ".join(clauses)})
+                ORDER BY id ASC LIMIT 5""",
+            [now - TELEPORT_CLAIM_TIMEOUT, *params],
         ).fetchall()
         if not rows:
             return []
@@ -1532,6 +1650,7 @@ class Handler(BaseHTTPRequestHandler):
         conn: sqlite3.Connection,
         now: int,
         target_user: str,
+        target_player_id: str,
         place: str,
         job: str,
         mode: str,
@@ -1540,9 +1659,9 @@ class Handler(BaseHTTPRequestHandler):
     ) -> int:
         cur = conn.execute(
             """INSERT INTO teleport_orders
-               (target_user, place_id, job_id, direct, server_mode, reason, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (target_user, place, job, 1 if direct else 0, mode, reason, now),
+               (target_user, target_player_id, place_id, job_id, direct, server_mode, reason, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (target_user, target_player_id, place, job, 1 if direct else 0, mode, reason, now),
         )
         conn.execute(
             """DELETE FROM teleport_orders WHERE acked_at > 0 AND acked_at < ?
@@ -1562,19 +1681,26 @@ class Handler(BaseHTTPRequestHandler):
         now: int,
         user: sqlite3.Row | None,
         gsid: str,
+        player_id: str = "",
     ) -> list[dict]:
         """Advance the armed target counter; on the roll that reaches rollN, queue a launch."""
-        if user is None:
-            return []
         st = conn.execute("SELECT * FROM teleport_state WHERE id = 1").fetchone()
         if st is None or not st["armed"]:
             return []
-        uname = (user["username"] or "").strip()
-        if not uname:
-            return []
+        uname = (user["username"] or "").strip() if user is not None else ""
+        pid = normalize_player_code(player_id)
+        if not PLAYER_ID_RE.match(pid):
+            pid = ""
+        target_pid = normalize_player_code(st["target_player_id"])
         target = (st["target_user"] or "").strip()
-        if target and target.lower() != uname.lower():
-            return []
+        if target_pid:
+            if pid != target_pid:
+                return []
+        else:
+            if user is None or not uname:
+                return []
+            if target and target.lower() != uname.lower():
+                return []
         roll_n = max(1, min(99, int(st["roll_n"] or 1)))
         done = int(st["done"] or 0) + 1
         if done < roll_n:
@@ -1597,9 +1723,9 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return []
         self.teleport_insert(
-            conn, now, uname, place, job, mode, bool(st["direct"]), "roll"
+            conn, now, uname, target_pid, place, job, mode, bool(st["direct"]), "roll"
         )
-        return self.teleport_claim(conn, now, gsid, user)
+        return self.teleport_claim(conn, now, gsid, user, pid)
 
     def handle_admin_teleport(self, conn: sqlite3.Connection, data: dict) -> None:
         user = self.require_admin(conn)
@@ -1608,31 +1734,30 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("save", "arm", "disarm", "clear", "send"):
             raise ApiError(400, "Acción de teleport no válida.")
         raw_target = str(data.get("targetUser") or "").strip()
-        target = self.teleport_target(conn, raw_target, allow_empty=not (
-            action in ("arm", "send") or (action == "save" and bool(raw_target))
-        ))
+        raw_pid = str(data.get("targetPlayerId") or "").strip()
+        st0 = self.teleport_state_public(conn)
+        target, target_pid = self.teleport_target_pair(conn, raw_target, raw_pid)
         if action == "clear":
-            target = ""
+            target, target_pid = "", ""
+        elif action == "save" and not raw_target and not raw_pid:
+            # Saving only destination fields keeps the selected target.
+            target, target_pid = st0["targetUser"], st0["targetPlayerId"]
+        elif action in ("arm", "send") and not target and not target_pid:
+            raise ApiError(400, "Selecciona un usuario registrado o un ID de dados como objetivo.")
         if action in ("clear", "disarm"):
-            place, job, mode, roll_n, direct = self.teleport_settings({**self.teleport_state_public(conn), **data})
+            place, job, mode, roll_n, direct = self.teleport_settings({**st0, **data})
         else:
             place, job, mode, roll_n, direct = self.teleport_settings(data)
-            if action == "save" and not data.get("targetUser"):
-                # Keep the existing target when the client only saved destination fields.
-                state = self.teleport_state_public(conn)
-                if state["targetUser"] and not target:
-                    target = state["targetUser"]
         if action == "save":
-            st = self.teleport_state_public(conn)
             if "armed" in data:
                 armed = bool(data.get("armed"))
                 done = 0
                 armed_at = now if armed else 0
             else:
-                armed = bool(st["armed"])
-                done = int(st["done"] or 0)
-                armed_at = int(st["armedAt"] or 0)
-            fired_at = int(st["firedAt"] or 0)
+                armed = bool(st0["armed"])
+                done = int(st0["done"] or 0)
+                armed_at = int(st0["armedAt"] or 0)
+            fired_at = int(st0["firedAt"] or 0)
         elif action == "arm":
             armed, done, armed_at, fired_at = True, 0, now, 0
         else:
@@ -1640,18 +1765,20 @@ class Handler(BaseHTTPRequestHandler):
         conn.execute(
             """UPDATE teleport_state SET
                  place_id = ?, job_id = ?, direct = ?, server_mode = ?, roll_n = ?,
-                 target_user = ?, armed = ?, done = ?, armed_at = ?, fired_at = ?,
-                 updated_by = ?, updated_at = ?
+                 target_user = ?, target_player_id = ?, armed = ?, done = ?,
+                 armed_at = ?, fired_at = ?, updated_by = ?, updated_at = ?
                WHERE id = 1""",
             (
                 place, job, 1 if direct else 0, mode, roll_n,
-                target, 1 if armed else 0, done, armed_at, fired_at,
+                target, target_pid, 1 if armed else 0, done, armed_at, fired_at,
                 user["id"], now,
             ),
         )
         orders: list[dict] = []
         if action == "send":
-            oid = self.teleport_insert(conn, now, target, place, job, mode, direct, "manual")
+            oid = self.teleport_insert(
+                conn, now, target, target_pid, place, job, mode, direct, "manual"
+            )
             row = conn.execute("SELECT * FROM teleport_orders WHERE id = ?", (oid,)).fetchone()
             orders.append(self.teleport_order_public(row))
         conn.commit()
@@ -1660,20 +1787,70 @@ class Handler(BaseHTTPRequestHandler):
             {"ok": True, "state": self.teleport_state_public(conn), "orders": orders},
         )
 
+    def teleport_owns_pid(
+        self,
+        conn: sqlite3.Connection,
+        gsid: str,
+        user: sqlite3.Row | None,
+        pid: str,
+    ) -> bool:
+        if not pid or not PLAYER_ID_RE.match(pid):
+            return False
+        if gsid and GSID_RE.match(gsid):
+            own = conn.execute(
+                "SELECT player_id FROM presence WHERE gsid = ?", (gsid,)
+            ).fetchone()
+            if own is not None and normalize_player_code(own["player_id"]) == pid:
+                return True
+        if user is not None:
+            row = conn.execute(
+                """SELECT 1 FROM presence p JOIN users u ON u.id = p.user_id
+                   WHERE p.player_id = ? AND u.username = ? COLLATE NOCASE LIMIT 1""",
+                (pid, (user["username"] or "").strip()),
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
+
     def handle_teleport_ack(self, conn: sqlite3.Connection, data: dict) -> None:
-        user = self.require_user(conn)
+        user = self.current_user(conn)
         now = int(time.time())
         try:
             oid = int(data.get("id"))
         except (TypeError, ValueError):
             raise ApiError(400, "Orden de teleport no válida.")
+        row = conn.execute("SELECT * FROM teleport_orders WHERE id = ?", (oid,)).fetchone()
+        if row is None:
+            raise ApiError(404, "Orden de teleport no encontrada.")
+        gsid = str(data.get("gsid") or "").strip()
+        qpid = normalize_player_code(data.get("player_id"))
+        if not self.teleport_owns_pid(conn, gsid, user, qpid):
+            qpid = ""
+            if GSID_RE.match(gsid):
+                pr = conn.execute(
+                    "SELECT player_id FROM presence WHERE gsid = ?", (gsid,)
+                ).fetchone()
+                if pr is not None:
+                    qpid = normalize_player_code(pr["player_id"])
+        target_pid = normalize_player_code(row["target_player_id"])
+        uname = (user["username"] or "").strip() if user is not None else ""
+        authorized = False
+        if target_pid:
+            authorized = bool(qpid) and qpid == target_pid and self.teleport_owns_pid(
+                conn, gsid, user, qpid
+            )
+        elif uname:
+            authorized = uname.lower() == (row["target_user"] or "").lower()
+        if not authorized:
+            self.send_json(200, {"ok": True, "acked": 0})
+            return
         ok = 1 if data.get("ok") else 0
         via = str(data.get("via") or "")[:32]
         error = str(data.get("error") or "")[:300]
         cur = conn.execute(
             """UPDATE teleport_orders SET acked_at = ?, ok = ?, via = ?, error = ?
-               WHERE id = ? AND target_user = ? COLLATE NOCASE AND acked_at = 0""",
-            (now, ok, via, error, oid, (user["username"] or "").strip()),
+               WHERE id = ? AND acked_at = 0""",
+            (now, ok, via, error, oid),
         )
         conn.commit()
         self.send_json(200, {"ok": True, "acked": cur.rowcount})
@@ -1754,6 +1931,37 @@ class Handler(BaseHTTPRequestHandler):
                ORDER BY last_seen_at DESC LIMIT ?""",
             (cutoff, MAX_PRESENCE_LIST),
         ).fetchall()
+        hidden_gsids = {
+            r["key"].lower()
+            for r in conn.execute(
+                "SELECT key FROM admin_hidden WHERE kind = 'gsid'"
+            ).fetchall()
+        }
+        hidden_users_rows = conn.execute(
+            "SELECT key FROM admin_hidden WHERE kind = 'user' ORDER BY key"
+        ).fetchall()
+        hidden_users = {r["key"].lower() for r in hidden_users_rows}
+        hidden_players_rows = conn.execute(
+            "SELECT key FROM admin_hidden WHERE kind = 'player' ORDER BY key"
+        ).fetchall()
+        hidden_players = {r["key"].upper() for r in hidden_players_rows}
+        visible_rows = []
+        for r in rows:
+            if (r["gsid"] or "").lower() in hidden_gsids:
+                continue
+            if (r["player_id"] or "").upper() in hidden_players:
+                continue
+            if r["user_id"]:
+                uname = (r["username"] or "").lower()
+                if not uname:
+                    u = conn.execute(
+                        "SELECT username FROM users WHERE id = ?", (r["user_id"],)
+                    ).fetchone()
+                    uname = (u["username"] or "").lower() if u is not None else ""
+                if uname and uname in hidden_users:
+                    continue
+            visible_rows.append(r)
+        rows = visible_rows
         gsids = [r["gsid"] for r in rows]
         msgs_by: dict[str, list[dict]] = {}
         if gsids:
@@ -1788,6 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
                 "countryCode": geo.get("country_code") or "",
                 "userAgent": r["user_agent"] or "",
                 "page": r["page"] or "",
+                "playerId": r["player_id"] or "",
                 "firstSeenAt": r["first_seen_at"],
                 "lastSeenAt": r["last_seen_at"],
                 "online": (now - int(r["last_seen_at"])) <= PRESENCE_ONLINE,
@@ -1816,10 +2025,286 @@ class Handler(BaseHTTPRequestHandler):
                 "onlineSeconds": PRESENCE_ONLINE,
                 "guests": guests,
                 "users": users,
+                "hiddenUsers": [r["key"] for r in hidden_users_rows],
+                "hiddenPlayers": [r["key"] for r in hidden_players_rows],
                 "teleportState": self.teleport_state_public(conn),
                 "teleportOrders": [self.teleport_order_public(r) for r in recent_orders],
             },
         )
+
+    def handle_admin_panel_lookup(self, conn: sqlite3.Connection, qs: dict) -> None:
+        """Admin lookup by registered user ID/name or by dice player ID, with IP and last rolls."""
+        self.require_admin(conn)
+        now = int(time.time())
+        raw_player = self._q1(qs, "playerId")
+        raw_user = self._q1(qs, "username")
+        if not raw_player and not raw_user:
+            raw_user = self._q1(qs, "q") or self._q1(qs, "id")
+        if raw_player:
+            pid = normalize_player_code(raw_player)
+            if not PLAYER_ID_RE.match(pid):
+                raise ApiError(400, "ID de dados inválido (8 letras o números, sin guiones).")
+            prow = conn.execute(
+                "SELECT * FROM players WHERE player_id = ?", (pid,)
+            ).fetchone()
+            if prow is None:
+                raise ApiError(404, "Ese ID de dados no existe todavía. Que tire una vez o revisa el ID.")
+            self.send_json(200, {"ok": True, "target": self.admin_panel_player(conn, prow, now)})
+            return
+        if raw_user:
+            urow = None
+            if re.fullmatch(r"\d{1,10}", raw_user):
+                urow = conn.execute(
+                    "SELECT id, username, email, is_admin, created_at FROM users WHERE id = ?",
+                    (int(raw_user),),
+                ).fetchone()
+            if urow is None:
+                urow = conn.execute(
+                    "SELECT id, username, email, is_admin, created_at FROM users WHERE username = ? COLLATE NOCASE",
+                    (raw_user,),
+                ).fetchone()
+            if urow is not None:
+                self.send_json(200, {"ok": True, "target": self.admin_panel_user(conn, urow, now)})
+                return
+            norm = normalize_player_code(raw_user)
+            if PLAYER_ID_RE.match(norm):
+                prow = conn.execute(
+                    "SELECT * FROM players WHERE player_id = ?", (norm,)
+                ).fetchone()
+                if prow is not None:
+                    self.send_json(
+                        200, {"ok": True, "target": self.admin_panel_player(conn, prow, now)}
+                    )
+                    return
+            raise ApiError(404, "Ese usuario o ID de dados no existe.")
+        if not raw_user:
+            raise ApiError(400, "Pon un usuario o un ID de dados.")
+
+    @staticmethod
+    def _q1(qs: dict, name: str) -> str:
+        vals = qs.get(name) or [""]
+        return str(vals[0] if vals else "").strip()
+
+    def admin_panel_player(
+        self, conn: sqlite3.Connection, prow: sqlite3.Row, now: int
+    ) -> dict:
+        pid = prow["player_id"]
+        pres = conn.execute(
+            """SELECT * FROM presence WHERE player_id = ?
+               ORDER BY last_seen_at DESC LIMIT 20""",
+            (pid,),
+        ).fetchall()
+        latest = pres[0] if pres else None
+        ip = (latest["ip"] if latest is not None else "") or (prow["ip"] or "")
+        geo = geo_cached(conn, ip)
+        owner = self.teleport_player_owner(conn, pid)
+        devices = []
+        for r in pres:
+            g = geo_cached(conn, r["ip"])
+            devices.append(
+                {
+                    "gsid": r["gsid"],
+                    "ip": r["ip"] or "",
+                    "username": r["username"] or "",
+                    "userId": r["user_id"],
+                    "city": g.get("city") or "",
+                    "region": g.get("region") or "",
+                    "country": g.get("country") or "",
+                    "countryCode": g.get("country_code") or "",
+                    "online": (now - int(r["last_seen_at"])) <= PRESENCE_ONLINE,
+                    "lastSeenAt": r["last_seen_at"],
+                }
+            )
+        online = any(d["online"] for d in devices)
+        rolls = conn.execute(
+            "SELECT * FROM rolls WHERE player_id = ? ORDER BY id DESC LIMIT 5", (pid,)
+        ).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM rolls WHERE player_id = ?", (pid,)
+        ).fetchone()[0]
+        return {
+            "kind": "player",
+            "key": pid,
+            "playerId": pid,
+            "username": owner,
+            "ip": ip,
+            "location": self._geo_label(geo),
+            "city": geo.get("city") or "",
+            "region": geo.get("region") or "",
+            "country": geo.get("country") or "",
+            "countryCode": geo.get("country_code") or "",
+            "online": online,
+            "lastSeenAt": latest["last_seen_at"] if latest is not None else int(prow["last_seen_at"] or 0),
+            "rollCount": int(total),
+            "recentRolls": [self._panel_roll(r) for r in rolls],
+            "devices": devices,
+            "canTeleport": True,
+        }
+
+    def admin_panel_user(
+        self, conn: sqlite3.Connection, urow: sqlite3.Row, now: int
+    ) -> dict:
+        uid = int(urow["id"])
+        uname = urow["username"] or ""
+        pres = conn.execute(
+            "SELECT * FROM presence WHERE user_id = ? ORDER BY last_seen_at DESC LIMIT 20",
+            (uid,),
+        ).fetchall()
+        latest = pres[0] if pres else None
+        ip = ""
+        for r in pres:
+            if r["ip"]:
+                ip = r["ip"]
+                break
+        geo = geo_cached(conn, ip)
+        pids: list[str] = []
+        for r in pres:
+            p = normalize_player_code(r["player_id"])
+            if PLAYER_ID_RE.match(p) and p not in pids:
+                pids.append(p)
+        devices = []
+        for r in pres:
+            g = geo_cached(conn, r["ip"])
+            devices.append(
+                {
+                    "gsid": r["gsid"],
+                    "ip": r["ip"] or "",
+                    "playerId": r["player_id"] or "",
+                    "city": g.get("city") or "",
+                    "region": g.get("region") or "",
+                    "country": g.get("country") or "",
+                    "countryCode": g.get("country_code") or "",
+                    "online": (now - int(r["last_seen_at"])) <= PRESENCE_ONLINE,
+                    "lastSeenAt": r["last_seen_at"],
+                }
+            )
+        online = any(d["online"] for d in devices)
+        rolls: list[dict] = []
+        total = 0
+        for pid in pids[:3]:
+            rows = conn.execute(
+                "SELECT * FROM rolls WHERE player_id = ? ORDER BY id DESC LIMIT 5", (pid,)
+            ).fetchall()
+            rolls.extend(self._panel_roll(r) for r in rows)
+            total += int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM rolls WHERE player_id = ?", (pid,)
+                ).fetchone()[0]
+            )
+        rolls.sort(key=lambda x: x["at"], reverse=True)
+        main_pid = pids[0] if pids else ""
+        return {
+            "kind": "user",
+            "key": uname,
+            "username": uname,
+            "userId": uid,
+            "email": urow["email"] or "",
+            "isAdmin": bool(urow["is_admin"]),
+            "playerId": main_pid,
+            "playerIds": pids,
+            "ip": ip,
+            "location": self._geo_label(geo),
+            "city": geo.get("city") or "",
+            "region": geo.get("region") or "",
+            "country": geo.get("country") or "",
+            "countryCode": geo.get("country_code") or "",
+            "online": online,
+            "lastSeenAt": latest["last_seen_at"] if latest is not None else 0,
+            "rollCount": total,
+            "recentRolls": rolls[:5],
+            "devices": devices,
+            "canTeleport": True,
+        }
+
+    @staticmethod
+    def _geo_label(geo: dict) -> str:
+        parts = [
+            str(geo.get("city") or "").strip(),
+            str(geo.get("region") or "").strip(),
+            str(geo.get("country") or "").strip(),
+        ]
+        return ", ".join(p for p in parts if p)
+
+    @staticmethod
+    def _panel_roll(row: sqlite3.Row) -> dict:
+        try:
+            values = json.loads(row["values_json"])
+        except (TypeError, ValueError):
+            values = []
+        return {
+            "id": int(row["id"]),
+            "type": row["roll_type"] or "",
+            "values": values if isinstance(values, list) else [],
+            "gameId": row["game_id"] or "",
+            "at": int(row["created_at"] or 0),
+        }
+
+    def handle_admin_panel_remove(self, conn: sqlite3.Connection, qs: dict) -> None:
+        """Remove a person/device/player row from the admin panel (the X action)."""
+        self.require_admin(conn)
+        kind = self._q1(qs, "kind").lower()
+        key = self._q1(qs, "key")
+        if kind == "user":
+            if not key:
+                raise ApiError(400, "Usuario no válido.")
+            u = conn.execute(
+                "SELECT id, username FROM users WHERE username = ? COLLATE NOCASE", (key,)
+            ).fetchone()
+            if u is None:
+                raise ApiError(404, "Ese usuario no está registrado.")
+            gsids = [
+                r["gsid"]
+                for r in conn.execute(
+                    """SELECT gsid FROM presence WHERE user_id = ?
+                       OR lower(username) = lower(?)""",
+                    (u["id"], u["username"]),
+                ).fetchall()
+            ]
+            if gsids:
+                marks = ",".join("?" for _ in gsids)
+                conn.execute(f"DELETE FROM admin_messages WHERE gsid IN ({marks})", gsids)
+            conn.execute(
+                "DELETE FROM presence WHERE user_id = ? OR lower(username) = lower(?)",
+                (u["id"], u["username"]),
+            )
+            conn.execute(
+                """INSERT INTO admin_hidden(kind, key, created_at) VALUES ('user', ?, ?)
+                   ON CONFLICT(kind, key) DO UPDATE SET created_at = excluded.created_at""",
+                (u["username"], int(time.time())),
+            )
+        elif kind == "gsid":
+            if not GSID_RE.match(key):
+                raise ApiError(400, "Visitante no válido.")
+            conn.execute("DELETE FROM admin_messages WHERE gsid = ?", (key,))
+            conn.execute("DELETE FROM presence WHERE gsid = ?", (key,))
+            conn.execute(
+                """INSERT INTO admin_hidden(kind, key, created_at) VALUES ('gsid', ?, ?)
+                   ON CONFLICT(kind, key) DO UPDATE SET created_at = excluded.created_at""",
+                (key, int(time.time())),
+            )
+        elif kind == "player":
+            pid = normalize_player_code(key)
+            if not PLAYER_ID_RE.match(pid):
+                raise ApiError(400, "ID de dados inválido.")
+            gsids = [
+                r["gsid"]
+                for r in conn.execute(
+                    "SELECT gsid FROM presence WHERE player_id = ?", (pid,)
+                ).fetchall()
+            ]
+            if gsids:
+                marks = ",".join("?" for _ in gsids)
+                conn.execute(f"DELETE FROM admin_messages WHERE gsid IN ({marks})", gsids)
+            conn.execute("DELETE FROM presence WHERE player_id = ?", (pid,))
+            conn.execute(
+                """INSERT INTO admin_hidden(kind, key, created_at) VALUES ('player', ?, ?)
+                   ON CONFLICT(kind, key) DO UPDATE SET created_at = excluded.created_at""",
+                (pid, int(time.time())),
+            )
+        else:
+            raise ApiError(400, "Tipo de entrada no válido.")
+        conn.commit()
+        self.send_json(200, {"ok": True, "removed": {"kind": kind, "key": key}})
 
     def handle_add_creator(self, conn: sqlite3.Connection, data: dict) -> None:
         user = self.require_admin(conn)
@@ -1900,7 +2385,7 @@ class Handler(BaseHTTPRequestHandler):
             (player["player_id"], player["player_id"], MAX_ROLLS_PER_PLAYER),
         )
         teleport_orders = self.teleport_after_roll(
-            conn, now, self.current_user(conn), gsid
+            conn, now, self.current_user(conn), gsid, player["player_id"]
         )
         conn.commit()
         row = conn.execute("SELECT * FROM rolls WHERE id = ?", (cur.lastrowid,)).fetchone()
