@@ -5,6 +5,7 @@ brainrot.db-shm
 server.log
 server.err
 server.pid
+webhook.txt
 
 # python
 __pycache__/
