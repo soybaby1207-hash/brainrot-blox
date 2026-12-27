@@ -454,10 +454,12 @@ body.bb-rolling footer.od-prose {
 }
 .bb-count{font-family:Arial,sans-serif;font-size:13px;opacity:.7;margin-left:4px}
 .bb-creators{gap:9px}
-.bb-creator{position:relative;display:flex;align-items:center;justify-content:center;gap:0;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.22);border-radius:13px;padding:9px 11px;min-height:58px}
-.bb-creator .bb-avatar{width:40px;height:40px;font-size:18px;border:2px solid rgba(255,255,255,.4)}
-.bb-creator-text{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;text-align:center;text-decoration:none;padding:0 46px}
-.bb-creator-name{font-family:Marvin,Arial,sans-serif;text-transform:uppercase;font-size:14px;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.bb-creator{position:relative;display:flex;align-items:center;justify-content:flex-start;gap:14px;background:rgba(190,125,130,.24);border:1px solid rgba(255,255,255,.22);border-radius:16px;padding:11px 12px 13px;min-height:78px}
+.bb-creator .bb-avatar{width:50px;height:50px;font-size:20px;border:2px solid rgba(255,255,255,.45)}
+.bb-creator-text{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;text-align:left;text-decoration:none;padding:0 30px 0 0}
+.bb-creator-label{display:inline-flex;align-items:center;gap:7px;min-width:0;max-width:100%}
+.bb-creator-name{font-family:'Arial Black',Arial,sans-serif;font-weight:800;text-transform:uppercase;font-size:16px;letter-spacing:.02em;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.bb-verified{flex:none;width:16px;height:16px;border-radius:50%;background:#fff;color:#c94c58;display:inline-flex;align-items:center;justify-content:center;font-family:Arial,sans-serif;font-size:11px;font-weight:900;line-height:1;box-shadow:0 0 0 1.5px rgba(190,125,130,.7)}
 a.bb-creator-text:hover .bb-creator-name{text-decoration:underline;text-underline-offset:3px}
 
 .bb-creators-rail{position:relative}
@@ -467,14 +469,12 @@ a.bb-creator-text:hover .bb-creator-name{text-decoration:underline;text-underlin
 body.bb-rolling .od-swap{opacity:0;pointer-events:none}
 .bb-creators{max-height:640px;overflow-y:auto}
 /* creators: static EN LIVE ring/badge (no rotation) */
-.bb-avatar-wrap{position:relative;flex:none;width:44px;height:44px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
-.bb-avatar-wrap .bb-avatar{width:40px;height:40px;font-size:17px}
-.bb-avatar-wrap.live{padding:2px;background:linear-gradient(135deg,#ff1a4b,#ff8a00,#ffe600);box-shadow:0 0 10px rgba(255,26,75,.65)}
-.bb-avatar-wrap.live .bb-avatar,.bb-avatar-wrap.live .bb-avatar-img{width:40px;height:40px;border:2px solid #0b0b0e;box-sizing:border-box;font-size:16px}
-.bb-avatar-img{width:40px;height:40px;border-radius:50%;object-fit:cover;display:block;border:1px solid rgba(255,255,255,.35);background:#222}
-.bb-live-badge{position:absolute;left:50%;bottom:-7px;transform:translateX(-50%);z-index:2;display:inline-flex;align-items:center;gap:3px;font-family:Marvin,Arial,sans-serif;font-size:8px;letter-spacing:.06em;line-height:1;padding:2px 5px;border-radius:999px;background:#ff1a4b;color:#fff;white-space:nowrap;text-transform:uppercase;box-shadow:0 0 0 1.5px #0b0b0e}
-.bb-live-badge::before{content:"";width:4px;height:4px;border-radius:50%;background:#fff}
-.bb-creator .bb-avatar-wrap{position:absolute;left:10px;top:50%;transform:translateY(-50%);margin:0}
+.bb-avatar-wrap{position:relative;flex:none;width:58px;height:58px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
+.bb-avatar-wrap .bb-avatar{width:50px;height:50px;font-size:20px}
+.bb-avatar-wrap.live{padding:2px;background:linear-gradient(135deg,#ff2a55,#ff1744);box-shadow:0 0 12px rgba(255,26,75,.75)}
+.bb-avatar-wrap.live .bb-avatar,.bb-avatar-wrap.live .bb-avatar-img{width:50px;height:50px;border:2px solid #b3203c;box-sizing:border-box;font-size:19px}
+.bb-avatar-img{width:50px;height:50px;border-radius:50%;object-fit:cover;display:block;border:1px solid rgba(255,255,255,.35);background:#222}
+.bb-live-badge{position:absolute;left:50%;bottom:-8px;transform:translateX(-50%);z-index:2;display:inline-flex;align-items:center;font-family:Arial,sans-serif;font-weight:800;font-size:9px;letter-spacing:.04em;line-height:1;padding:2px 6px;border-radius:5px;background:#ff1744;color:#fff;white-space:nowrap;text-transform:uppercase;box-shadow:0 0 0 1.5px rgba(150,25,45,.9)}
 .bb-creator .bb-x{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
 .bb-creator .bb-x:active{transform:translateY(-50%) scale(.94)}
 .bb-photo-pick{position:relative;display:flex;align-items:center;justify-content:center;gap:6px;background:rgba(255,255,255,.12);border:1.5px dashed rgba(255,255,255,.35);border-radius:7px;padding:7px 10px;color:#fff;font-family:Marvin,Arial,sans-serif;font-size:12.5px;cursor:pointer;overflow:hidden}
@@ -2121,10 +2121,17 @@ if (state.history.length) {
       const text = document.createElement(url ? 'a' : 'div');
       text.className = 'bb-creator-text';
       if (url) { text.href = url; text.target = '_blank'; text.rel = 'noopener noreferrer'; }
+      const label = document.createElement('span');
+      label.className = 'bb-creator-label';
       const nm = document.createElement('span');
       nm.className = 'bb-creator-name';
       nm.textContent = c.name;
-      text.appendChild(nm);
+      label.appendChild(nm);
+      const vf = document.createElement('span');
+      vf.className = 'bb-verified';
+      vf.textContent = '✓';
+      label.appendChild(vf);
+      text.appendChild(label);
       row.appendChild(text);
       if (admin) {
         const x = document.createElement('button');
