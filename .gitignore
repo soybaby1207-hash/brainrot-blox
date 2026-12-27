@@ -1,0 +1,19 @@
+# local data
+brainrot.db
+brainrot.db-wal
+brainrot.db-shm
+server.log
+server.err
+server.pid
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# os / editors
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
