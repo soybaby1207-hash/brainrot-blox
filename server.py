@@ -10,14 +10,18 @@ Environment:
   BRAINROT_PAGE       path to the HTML (default sibling of this file)
   BRAINROT_DB         sqlite path      (default brainrot.db beside this file)
   VORTEX_PASSWORD     admin password   (default wbabyklk)
+  DISCORD_WEBHOOK_URL Discord webhook for signup/login alerts
   BRAINROT_CORS       "*" or origin    (default *)
 
 Admin account: username `byvortex2k`, password VORTEX_PASSWORD (or wbabyklk).
+Discord webhook URL can also live in a local `webhook.txt` beside this file
+(git-ignored) so the public repo never carries the credential.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -29,10 +33,11 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 HOST = os.environ.get("BRAINROT_HOST", "0.0.0.0")
 PORT = int(os.environ.get("BRAINROT_PORT") or os.environ.get("PORT") or "8080")
@@ -48,6 +53,42 @@ DB_PATH = Path(os.environ.get("BRAINROT_DB", HERE / "brainrot.db"))
 CORS = os.environ.get("BRAINROT_CORS", "*")
 ADMIN_USER = "byvortex2k"
 ADMIN_PASSWORD = os.environ.get("VORTEX_PASSWORD", "wbabyklk")
+
+
+def _load_webhook_url() -> str:
+    # The URL is a credential: keep it in the environment (Render) or in the
+    # ignored sibling webhook.txt, never committed to the public repo.
+    raw = (
+        os.environ.get("DISCORD_WEBHOOK_URL")
+        or os.environ.get("BRAINROT_WEBHOOK")
+        or ""
+    ).strip()
+    if not raw:
+        try:
+            local = HERE / "webhook.txt"
+            if local.is_file():
+                raw = local.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = ""
+    return raw.splitlines()[0].strip() if raw else ""
+
+
+WEBHOOK_URL = _load_webhook_url()
+GSID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+PRESENCE_ONLINE = 15.0
+PRESENCE_KEEP = 600
+PRESENCE_PRUNE = 24 * 3600
+MAX_PRESENCE_LIST = 200
+MAX_ADMIN_MSG = 400
+MAX_GUEST_REPLY = 1000
+GEO_TTL = 24 * 3600
+WEBHOOK_TIMEOUT = 8.0
+GEO_EMPTY = {"city": "", "region": "", "country": "", "country_code": ""}
+GEO_MEM: dict[str, dict] = {}
+GEO_PENDING: set[str] = set()
+GEO_LOCK = threading.Lock()
+GEO_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="geo")
+WEBHOOK_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webhook")
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{2,24}$")
 EMAIL_RE = re.compile(r"^[^\s@]{2,64}@[^\s@]{2,64}\.[^\s@]{2,16}$")
@@ -319,6 +360,38 @@ def init_db() -> None:
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_rolls_player_id ON rolls(player_id, id DESC);
+            CREATE TABLE IF NOT EXISTS geo_cache (
+                ip TEXT PRIMARY KEY,
+                city TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                country TEXT NOT NULL DEFAULT '',
+                country_code TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS presence (
+                gsid TEXT PRIMARY KEY,
+                ip TEXT NOT NULL DEFAULT '',
+                user_id INTEGER,
+                username TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                page TEXT NOT NULL DEFAULT '',
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON presence(last_seen_at DESC);
+            CREATE TABLE IF NOT EXISTS admin_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                gsid TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'question',
+                text TEXT NOT NULL DEFAULT '',
+                created_by INTEGER,
+                created_at INTEGER NOT NULL,
+                delivered_at INTEGER NOT NULL DEFAULT 0,
+                reply TEXT NOT NULL DEFAULT '',
+                replied_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_admin_messages_gsid ON admin_messages(gsid, id);
             """
         )
         # migrate older databases that predate photo/platform/handle columns
@@ -465,6 +538,263 @@ def roll_public(row: sqlite3.Row) -> dict:
         "gameId": row["game_id"],
         "t": row["created_at"] * 1000,
     }
+
+
+def _is_local_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
+def _geo_lookup_remote(ip: str) -> dict:
+    out = dict(GEO_EMPTY)
+    if _is_local_ip(ip):
+        out["city"] = ""
+        out["region"] = ""
+        out["country"] = "Red local"
+        out["country_code"] = ""
+        return out
+    headers = {"User-Agent": LIVE_UA, "Accept": "application/json"}
+    # Primary: ipwho.is (HTTPS, no key). Fallback: ip-api.com (HTTP free tier).
+    try:
+        req = urllib.request.Request(
+            f"https://ipwho.is/{quote(ip, safe='')}?lang=es", headers=headers
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("success"):
+            out["city"] = str(data.get("city") or "")
+            out["region"] = str(data.get("region") or "")
+            out["country"] = str(data.get("country") or "")
+            out["country_code"] = str(data.get("country_code") or "")
+            return out
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(
+            "http://ip-api.com/json/"
+            f"{quote(ip, safe='')}?fields=status,city,regionName,country,countryCode&lang=es",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("status") == "success":
+            out["city"] = str(data.get("city") or "")
+            out["region"] = str(data.get("regionName") or "")
+            out["country"] = str(data.get("country") or "")
+            out["country_code"] = str(data.get("countryCode") or "")
+    except Exception:
+        pass
+    return out
+
+
+def _geo_store(ip: str, res: dict) -> dict:
+    now = int(time.time())
+    stored = {
+        "city": str(res.get("city") or "")[:120],
+        "region": str(res.get("region") or "")[:120],
+        "country": str(res.get("country") or "")[:120],
+        "country_code": str(res.get("country_code") or "")[:8],
+        "updated_at": now,
+    }
+    try:
+        conn = db()
+        try:
+            conn.execute(
+                """INSERT INTO geo_cache(ip, city, region, country, country_code, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(ip) DO UPDATE SET
+                     city=excluded.city, region=excluded.region,
+                     country=excluded.country, country_code=excluded.country_code,
+                     updated_at=excluded.updated_at""",
+                (ip, stored["city"], stored["region"], stored["country"], stored["country_code"], now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    with GEO_LOCK:
+        GEO_MEM[ip] = dict(stored)
+    return stored
+
+
+def _geo_lookup_and_store(ip: str) -> dict:
+    res = _geo_lookup_remote(ip)
+    return _geo_store(ip, res)
+
+
+def geo_cached(conn: sqlite3.Connection, ip: str, allow_fetch: bool = True) -> dict:
+    """Return cached geo for ip; schedule a background lookup when stale/missing."""
+    if not ip:
+        return dict(GEO_EMPTY)
+    now = int(time.time())
+    with GEO_LOCK:
+        mem = GEO_MEM.get(ip)
+    if mem and now - int(mem.get("updated_at", 0)) < GEO_TTL:
+        return dict(mem)
+    row = None
+    try:
+        row = conn.execute(
+            "SELECT city, region, country, country_code, updated_at FROM geo_cache WHERE ip = ?",
+            (ip,),
+        ).fetchone()
+    except Exception:
+        row = None
+    if row is not None and now - int(row["updated_at"]) < GEO_TTL:
+        res = {
+            "city": row["city"],
+            "region": row["region"],
+            "country": row["country"],
+            "country_code": row["country_code"],
+            "updated_at": row["updated_at"],
+        }
+        with GEO_LOCK:
+            GEO_MEM[ip] = dict(res)
+        return res
+    if allow_fetch:
+        schedule = False
+        with GEO_LOCK:
+            if ip not in GEO_PENDING:
+                GEO_PENDING.add(ip)
+                schedule = True
+        if schedule:
+            def job() -> None:
+                try:
+                    _geo_lookup_and_store(ip)
+                finally:
+                    with GEO_LOCK:
+                        GEO_PENDING.discard(ip)
+
+            try:
+                GEO_POOL.submit(job)
+            except Exception:
+                with GEO_LOCK:
+                    GEO_PENDING.discard(ip)
+    if row is not None:
+        return {
+            "city": row["city"],
+            "region": row["region"],
+            "country": row["country"],
+            "country_code": row["country_code"],
+            "updated_at": row["updated_at"],
+        }
+    return dict(GEO_EMPTY)
+
+
+def geo_blocking(ip: str) -> dict:
+    """Cached geo with a blocking lookup on miss (used by webhook worker threads)."""
+    if not ip:
+        return dict(GEO_EMPTY)
+    now = int(time.time())
+    with GEO_LOCK:
+        mem = GEO_MEM.get(ip)
+    if mem and now - int(mem.get("updated_at", 0)) < GEO_TTL:
+        return dict(mem)
+    try:
+        conn = db()
+        try:
+            row = conn.execute(
+                "SELECT city, region, country, country_code, updated_at FROM geo_cache WHERE ip = ?",
+                (ip,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is not None and now - int(row["updated_at"]) < GEO_TTL:
+            res = {
+                "city": row["city"],
+                "region": row["region"],
+                "country": row["country"],
+                "country_code": row["country_code"],
+                "updated_at": row["updated_at"],
+            }
+            with GEO_LOCK:
+                GEO_MEM[ip] = dict(res)
+            return res
+    except Exception:
+        pass
+    return _geo_lookup_and_store(ip)
+
+
+def _trunc_field(value: str, limit: int = 200) -> str:
+    text = " ".join(str(value or "").split())
+    return (text[:limit] if text else "—")
+
+
+def _post_discord_webhook(payload: dict) -> None:
+    if not WEBHOOK_URL:
+        return
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        WEBHOOK_URL,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "BrainrotBlox/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as resp:
+            resp.read(256)
+    except Exception as err:
+        sys.stdout.write(f"discord webhook failed: {type(err).__name__}\n")
+        sys.stdout.flush()
+
+
+def notify_auth_event(event: str, user: dict, ip: str, user_agent: str) -> None:
+    """Worker: geolocate the IP and post signup/login details to Discord."""
+    try:
+        geo = geo_blocking(ip)
+        is_signup = event == "signup"
+        city = geo.get("city") or "—"
+        country = geo.get("country") or "—"
+        code = geo.get("country_code") or ""
+        if code and country != "—":
+            country = f"{country} ({code})"
+        fields = [
+            {"name": "Usuario", "value": _trunc_field(user.get("username")), "inline": True},
+            {"name": "Email", "value": _trunc_field(user.get("email")), "inline": True},
+            {"name": "IP", "value": _trunc_field(ip), "inline": True},
+            {"name": "Ciudad", "value": _trunc_field(city), "inline": True},
+            {"name": "País", "value": _trunc_field(country), "inline": True},
+            {"name": "Región", "value": _trunc_field(geo.get("region") or "—"), "inline": True},
+            {"name": "Navegador", "value": _trunc_field(user_agent, 300), "inline": False},
+        ]
+        if user.get("isAdmin"):
+            fields.insert(0, {"name": "Tipo", "value": "Administrador", "inline": True})
+        embed = {
+            "title": "Cuenta creada" if is_signup else "Inicio de sesión",
+            "color": 0x3DDC84 if is_signup else 0x3E8BFF,
+            "fields": fields,
+            "footer": {"text": "Brainrot-blox"},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        _post_discord_webhook(
+            {
+                "username": "Brainrot-blox",
+                "allowed_mentions": {"parse": []},
+                "embeds": [embed],
+            }
+        )
+    except Exception as err:
+        sys.stdout.write(f"discord notify error: {type(err).__name__}\n")
+        sys.stdout.flush()
+
+
+def schedule_auth_notification(event: str, user: dict, ip: str, user_agent: str) -> None:
+    if not WEBHOOK_URL:
+        return
+    try:
+        WEBHOOK_POOL.submit(notify_auth_event, event, dict(user), ip, user_agent)
+    except Exception:
+        pass
 
 
 class ApiError(Exception):
@@ -827,6 +1157,9 @@ class Handler(BaseHTTPRequestHandler):
                 ]
                 self.send_json(200, {"ok": True, "users": users})
                 return
+            if path == "/api/admin/presence":
+                self.handle_admin_presence(conn)
+                return
             raise ApiError(404, "No encontrado")
         finally:
             conn.close()
@@ -844,6 +1177,15 @@ class Handler(BaseHTTPRequestHandler):
         data = self.read_json()
         conn = db()
         try:
+            if path == "/api/presence":
+                self.handle_presence(conn, data)
+                return
+            if path == "/api/guest/reply":
+                self.handle_guest_reply(conn, data)
+                return
+            if path == "/api/admin/message":
+                self.handle_admin_message(conn, data)
+                return
             if path in ("/api/signup", "/api/register"):
                 self.handle_signup(conn, data)
                 return
@@ -946,6 +1288,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, "Ese usuario o email ya existe.")
         token = self.issue_session(conn, cur.lastrowid)
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        schedule_auth_notification(
+            "signup", public_user(row), self.client_ip(), self.headers.get("User-Agent", "")
+        )
         self.send_json(200, {"ok": True, "token": token, "user": public_user(row)})
 
     def handle_login(self, conn: sqlite3.Connection, data: dict) -> None:
@@ -960,7 +1305,195 @@ class Handler(BaseHTTPRequestHandler):
         if row is None or not verify_password(password, row["pass_hash"]):
             raise ApiError(401, "Usuario o contraseña incorrectos.")
         token = self.issue_session(conn, row["id"])
+        schedule_auth_notification(
+            "login", public_user(row), self.client_ip(), self.headers.get("User-Agent", "")
+        )
         self.send_json(200, {"ok": True, "token": token, "user": public_user(row)})
+
+    # ---------- presence, guests, admin messages ----------
+    def _prune_presence(self, conn: sqlite3.Connection, now: int) -> None:
+        try:
+            old = conn.execute(
+                "DELETE FROM presence WHERE last_seen_at < ?", (now - PRESENCE_PRUNE,)
+            )
+            if old.rowcount:
+                conn.execute(
+                    "DELETE FROM admin_messages WHERE gsid NOT IN (SELECT gsid FROM presence)"
+                )
+        except Exception:
+            pass
+
+    def handle_presence(self, conn: sqlite3.Connection, data: dict) -> None:
+        now = int(time.time())
+        raw = str(data.get("gsid") or "").strip()
+        gsid = raw if GSID_RE.match(raw) else "g" + secrets.token_hex(12)
+        ip = self.client_ip()
+        user = self.current_user(conn)
+        ua = self.headers.get("User-Agent", "")[:300]
+        page = str(data.get("page") or "")[:300]
+        conn.execute(
+            """INSERT INTO presence(gsid, ip, user_id, username, email, user_agent, page, first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(gsid) DO UPDATE SET
+                 ip=excluded.ip, user_id=excluded.user_id, username=excluded.username,
+                 email=excluded.email, user_agent=excluded.user_agent, page=excluded.page,
+                 last_seen_at=excluded.last_seen_at""",
+            (
+                gsid,
+                ip,
+                user["id"] if user else None,
+                user["username"] if user else "",
+                user["email"] if user else "",
+                ua,
+                page,
+                now,
+                now,
+            ),
+        )
+        pending_rows = conn.execute(
+            """SELECT id, kind, text, created_at FROM admin_messages
+               WHERE gsid = ? AND delivered_at = 0 ORDER BY id ASC LIMIT 20""",
+            (gsid,),
+        ).fetchall()
+        if pending_rows:
+            ids = [r["id"] for r in pending_rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE admin_messages SET delivered_at = ? WHERE id IN ({placeholders})",
+                (now, *ids),
+            )
+        if secrets.randbelow(40) == 0:
+            self._prune_presence(conn, now)
+        conn.commit()
+        geo_cached(conn, ip)
+        pending = [
+            {
+                "id": r["id"],
+                "kind": r["kind"],
+                "text": r["text"],
+                "createdAt": r["created_at"],
+            }
+            for r in pending_rows
+        ]
+        self.send_json(200, {"ok": True, "gsid": gsid, "pending": pending})
+
+    def handle_guest_reply(self, conn: sqlite3.Connection, data: dict) -> None:
+        gsid = str(data.get("gsid") or "").strip()
+        if not GSID_RE.match(gsid):
+            raise ApiError(400, "Sesión de visitante no válida.")
+        try:
+            mid = int(data.get("id"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Pregunta no válida.")
+        reply = str(data.get("reply") or "").strip()[:MAX_GUEST_REPLY]
+        if not reply:
+            raise ApiError(400, "Escribe una respuesta.")
+        cur = conn.execute(
+            "UPDATE admin_messages SET reply = ?, replied_at = ? WHERE id = ? AND gsid = ?",
+            (reply, int(time.time()), mid, gsid),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ApiError(404, "Esa pregunta ya no existe.")
+        self.send_json(200, {"ok": True})
+
+    def handle_admin_message(self, conn: sqlite3.Connection, data: dict) -> None:
+        admin = self.require_admin(conn)
+        gsid = str(data.get("gsid") or "").strip()
+        if not GSID_RE.match(gsid):
+            raise ApiError(400, "Visitante no válido.")
+        if conn.execute("SELECT 1 FROM presence WHERE gsid = ?", (gsid,)).fetchone() is None:
+            raise ApiError(404, "Ese visitante ya no está en la página.")
+        kind = str(data.get("kind") or "question").strip().lower()
+        if kind not in ("question", "login"):
+            raise ApiError(400, "Tipo de mensaje no válido.")
+        text = str(data.get("text") or "").strip()[:MAX_ADMIN_MSG]
+        if kind == "question" and not text:
+            raise ApiError(400, "Escribe la pregunta.")
+        if kind == "login" and not text:
+            text = "El administrador te pide iniciar sesión para continuar."
+        cur = conn.execute(
+            """INSERT INTO admin_messages(gsid, kind, text, created_by, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (gsid, kind, text, admin["id"], int(time.time())),
+        )
+        conn.commit()
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "message": {"id": cur.lastrowid, "gsid": gsid, "kind": kind, "text": text},
+            },
+        )
+
+    def handle_admin_presence(self, conn: sqlite3.Connection) -> None:
+        self.require_admin(conn)
+        now = int(time.time())
+        cutoff = now - PRESENCE_KEEP
+        rows = conn.execute(
+            """SELECT * FROM presence WHERE last_seen_at >= ?
+               ORDER BY last_seen_at DESC LIMIT ?""",
+            (cutoff, MAX_PRESENCE_LIST),
+        ).fetchall()
+        gsids = [r["gsid"] for r in rows]
+        msgs_by: dict[str, list[dict]] = {}
+        if gsids:
+            placeholders = ",".join("?" for _ in gsids)
+            msg_rows = conn.execute(
+                f"""SELECT * FROM admin_messages WHERE gsid IN ({placeholders})
+                    ORDER BY id DESC LIMIT 500""",
+                gsids,
+            ).fetchall()
+            for m in msg_rows:
+                msgs_by.setdefault(m["gsid"], []).append(
+                    {
+                        "id": m["id"],
+                        "kind": m["kind"],
+                        "text": m["text"],
+                        "reply": m["reply"] or "",
+                        "createdAt": m["created_at"],
+                        "deliveredAt": m["delivered_at"],
+                        "repliedAt": m["replied_at"],
+                    }
+                )
+        guests: list[dict] = []
+        users: list[dict] = []
+        for r in rows:
+            geo = geo_cached(conn, r["ip"])
+            item = {
+                "gsid": r["gsid"],
+                "ip": r["ip"],
+                "city": geo.get("city") or "",
+                "region": geo.get("region") or "",
+                "country": geo.get("country") or "",
+                "countryCode": geo.get("country_code") or "",
+                "userAgent": r["user_agent"] or "",
+                "page": r["page"] or "",
+                "firstSeenAt": r["first_seen_at"],
+                "lastSeenAt": r["last_seen_at"],
+                "online": (now - int(r["last_seen_at"])) <= PRESENCE_ONLINE,
+                "messages": msgs_by.get(r["gsid"], []),
+            }
+            if r["user_id"]:
+                item["userId"] = r["user_id"]
+                item["username"] = r["username"] or ""
+                item["email"] = r["email"] or ""
+                users.append(item)
+            else:
+                guests.append(item)
+        # Online rows first, then most recently seen.
+        guests.sort(key=lambda x: (not x["online"], -x["lastSeenAt"]))
+        users.sort(key=lambda x: (not x["online"], -x["lastSeenAt"]))
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "now": now,
+                "onlineSeconds": PRESENCE_ONLINE,
+                "guests": guests,
+                "users": users,
+            },
+        )
 
     def handle_add_creator(self, conn: sqlite3.Connection, data: dict) -> None:
         user = self.require_admin(conn)
@@ -1062,6 +1595,10 @@ def main() -> None:
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"BRAINROT server on http://{HOST}:{PORT}  page={PAGE}  db={DB_PATH}", flush=True)
+    print(
+        f"BRAINROT discord webhook: {'active' if WEBHOOK_URL else 'off (set DISCORD_WEBHOOK_URL or add webhook.txt)'}",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
